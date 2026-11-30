@@ -231,7 +231,7 @@ db.exec(`
     max_per_user INTEGER NOT NULL DEFAULT 1 CHECK (max_per_user > 0),
     starts_on TEXT,
     ends_on TEXT,
-    status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'paused', 'ended')),
+    status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'paused', 'ended', 'expired')),
     created_by TEXT NOT NULL,
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
@@ -265,6 +265,53 @@ try { db.exec("ALTER TABLE reward_requests ADD COLUMN regular_price REAL;"); } c
 try { db.exec("ALTER TABLE reward_offers ADD COLUMN price_php REAL NOT NULL DEFAULT 0;"); } catch (e) {}
 try { db.exec("ALTER TABLE reward_offers ADD COLUMN image TEXT;"); } catch (e) {}
 try { db.exec("ALTER TABLE reward_offers ADD COLUMN listed_at TEXT;"); } catch (e) {}
+const rewardOffersSchema = db.prepare(
+  "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'reward_offers'",
+).get() as { sql: string } | undefined;
+if (rewardOffersSchema && !rewardOffersSchema.sql.includes("'expired'")) {
+  const foreignKeysEnabled = db.pragma("foreign_keys", { simple: true }) as number;
+  if (foreignKeysEnabled) db.pragma("foreign_keys = OFF");
+  try {
+    db.transaction(() => {
+      db.exec(`
+        CREATE TABLE reward_offers_status_migration (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          title TEXT NOT NULL,
+          description TEXT NOT NULL DEFAULT '',
+          terms TEXT NOT NULL DEFAULT '',
+          regular_price REAL,
+          discounted_price REAL,
+          image TEXT,
+          price_php REAL NOT NULL DEFAULT 0,
+          listed_at TEXT,
+          credit_cost INTEGER NOT NULL CHECK (credit_cost > 0),
+          quantity_available INTEGER,
+          max_per_user INTEGER NOT NULL DEFAULT 1 CHECK (max_per_user > 0),
+          starts_on TEXT,
+          ends_on TEXT,
+          status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'paused', 'ended', 'expired')),
+          created_by TEXT NOT NULL,
+          created_at TEXT NOT NULL DEFAULT (datetime('now')),
+          updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        INSERT INTO reward_offers_status_migration
+          (id, title, description, terms, regular_price, discounted_price, image, price_php,
+           listed_at, credit_cost, quantity_available, max_per_user, starts_on, ends_on,
+           status, created_by, created_at, updated_at)
+        SELECT id, title, description, terms, regular_price, discounted_price, image, price_php,
+               listed_at, credit_cost, quantity_available, max_per_user, starts_on, ends_on,
+               status, created_by, created_at, updated_at
+        FROM reward_offers;
+        DROP TABLE reward_offers;
+        ALTER TABLE reward_offers_status_migration RENAME TO reward_offers;
+        CREATE INDEX IF NOT EXISTS idx_reward_offers_status_dates
+          ON reward_offers(status, starts_on, ends_on);
+      `);
+    })();
+  } finally {
+    if (foreignKeysEnabled) db.pragma("foreign_keys = ON");
+  }
+}
 try {
   db.exec(`
     CREATE TRIGGER IF NOT EXISTS trg_reward_offers_price_required_insert

@@ -126,6 +126,7 @@ export default function PrintScreen({ onBack, theme, onToggleTheme }: Props) {
   // Kiosk controls: { feature: message } for every part the admin switched off
   const off = useKioskControls();
   const printOff = "print" in off;
+  const printerAutoDisabled = off.print === "Printing is temporarily unavailable.";
   const depositOff = "deposit" in off;
   const jamActive = "jam" in off;
   const rfidBlocked = printOff || "rfid" in off;
@@ -655,7 +656,7 @@ export default function PrintScreen({ onBack, theme, onToggleTheme }: Props) {
             </div>
 
             {/* Right Column: Touch-Optimized Settings Pane */}
-            <div className="print-settings-pane" style={settingsPane}>
+            <div className="print-settings-pane" style={{ ...settingsPane, opacity: printerAutoDisabled ? 0.62 : 1, filter: printerAutoDisabled ? "grayscale(1)" : undefined }}>
               <div style={{ fontSize: 20, fontWeight: 700, textAlign: "center" }}>Print Settings</div>
 
               <div style={infoRow}>
@@ -761,8 +762,12 @@ export default function PrintScreen({ onBack, theme, onToggleTheme }: Props) {
 
               {(rfidBlocked || guestBlocked) && (
                 <div style={{ fontSize: 14, lineHeight: 1.45, color: "var(--kiosk-accent-text)", background: "var(--kiosk-warning-bg)", border: "1px solid var(--kiosk-warning-border)", borderRadius: 6, padding: "10px 12px" }}>
-                  {rfidBlocked && <div><strong>RFID &amp; PIN:</strong> {rfidReason}</div>}
-                  {guestBlocked && <div><strong>Non-RFID (Bottles):</strong> {guestReason}</div>}
+                  {printerAutoDisabled
+                    ? <strong>Printing is temporarily unavailable.</strong>
+                    : <>
+                        {rfidBlocked && <div><strong>RFID &amp; PIN:</strong> {rfidReason}</div>}
+                        {guestBlocked && <div><strong>Non-RFID (Bottles):</strong> {guestReason}</div>}
+                      </>}
                 </div>
               )}
 

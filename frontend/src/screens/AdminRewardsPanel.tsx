@@ -1,7 +1,10 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { API } from "../config";
+import { getOfferImageSource, handleOfferImageError } from "../offerImage";
 
-type OfferStatus = "active" | "paused" | "ended";
+type OfferStatus = "active" | "paused" | "ended" | "expired";
+type EffectiveOfferStatus = OfferStatus | "scheduled" | "sold_out";
+type OfferStatusFilter = "all" | EffectiveOfferStatus;
 type RequestStatus = "pending" | "approved" | "ready" | "fulfilled" | "declined" | "cancelled";
 type RedemptionStatus = "pending" | "approved" | "ready" | "fulfilled" | "declined";
 
@@ -18,6 +21,7 @@ interface RewardOffer {
   startsOn: string | null;
   endsOn: string | null;
   status: OfferStatus;
+  effectiveStatus: EffectiveOfferStatus;
   createdAt: string;
 }
 
@@ -105,6 +109,56 @@ const primaryButton: React.CSSProperties = {
   cursor: "pointer",
 };
 
+function manilaInputToUtc(value: string): string {
+  const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})$/.exec(value);
+  if (!match) throw new Error("Enter a valid end date and time.");
+  const [, year, month, day, hour, minute] = match.map(Number);
+  return new Date(Date.UTC(year, month - 1, day, hour - 8, minute)).toISOString();
+}
+
+function offerEndToManilaInput(value: string | null): string {
+  if (!value) return "";
+  const dateOnly = /^\d{4}-\d{2}-\d{2}$/.test(value);
+  const parsed = new Date(dateOnly ? `${value}T23:59:00+08:00` : value);
+  if (Number.isNaN(parsed.getTime())) return "";
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Manila",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  }).formatToParts(parsed);
+  const part = (type: Intl.DateTimeFormatPartTypes) => parts.find(item => item.type === type)?.value ?? "";
+  return `${part("year")}-${part("month")}-${part("day")}T${part("hour")}:${part("minute")}`;
+}
+
+function formatOfferEnd(value: string | null): string {
+  if (!value) return "";
+  const dateOnly = /^\d{4}-\d{2}-\d{2}$/.test(value);
+  const parsed = new Date(dateOnly ? `${value}T23:59:59.999+08:00` : value);
+  if (Number.isNaN(parsed.getTime())) return value;
+  return new Intl.DateTimeFormat("en-US", {
+    timeZone: "Asia/Manila",
+    month: "2-digit",
+    day: "2-digit",
+    year: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+  }).format(parsed);
+}
+
+function formatManilaTimestamp(value: string): string {
+  const parsed = new Date(`${value.replace(" ", "T")}Z`);
+  if (Number.isNaN(parsed.getTime())) return value;
+  return new Intl.DateTimeFormat("en-US", {
+    timeZone: "Asia/Manila",
+    dateStyle: "short",
+    timeStyle: "short",
+  }).format(parsed);
+}
+
 export default function AdminRewardsPanel({ token }: { token: string }) {
   const [data, setData] = useState<RewardsData | null>(null);
   const [loading, setLoading] = useState(true);
@@ -112,8 +166,18 @@ export default function AdminRewardsPanel({ token }: { token: string }) {
   const [error, setError] = useState("");
   const [form, setForm] = useState<OfferForm>(emptyForm);
   const [editingId, setEditingId] = useState<number | null>(null);
-  const [creditsPerPeso, setCreditsPerPeso] = useState("10");
+  const [selectedImage, setSelectedImage] = useState<File | null>(null);
+  const [removeCurrentImage, setRemoveCurrentImage] = useState(false);
+  const [selectedImagePreview, setSelectedImagePreview] = useState<string | null>(null);
+  const imageInputRef = useRef<HTMLInputElement>(null);
+  const [creditsPerPeso, setCreditsPerPeso] = useState("");
   const [newBadgeDays, setNewBadgeDays] = useState("7");
+  const [offerStatusFilter, setOfferStatusFilter] = useState<OfferStatusFilter>("all");
+  const [reactivatingOffer, setReactivatingOffer] = useState<RewardOffer | null>(null);
+  const [reactivateEndOn, setReactivateEndOn] = useState("");
+  const [reactivateNoEnd, setReactivateNoEnd] = useState(false);
+  const [reactivateQuantity, setReactivateQuantity] = useState("");
+  const [reactivationError, setReactivationError] = useState("");
 
   const authHeaders = useCallback((json = false): HeadersInit => ({
     Authorization: `Bearer ${token}`,
@@ -140,6 +204,32 @@ export default function AdminRewardsPanel({ token }: { token: string }) {
 
   useEffect(() => { void load(); }, [load]);
 
+  const refreshOfferStatuses = useCallback(async () => {
+    try {
+      const response = await fetch(`${API}/api/admin/rewards`, { headers: authHeaders() });
+      const body = await response.json();
+      if (!response.ok) throw new Error(body.error ?? `Could not refresh offers (${response.status}).`);
+      setData(current => current ? { ...current, offers: body.offers } : body as RewardsData);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Could not refresh offer statuses.");
+    }
+  }, [authHeaders]);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => { void refreshOfferStatuses(); }, 60_000);
+    return () => window.clearInterval(timer);
+  }, [refreshOfferStatuses]);
+
+  useEffect(() => {
+    if (!selectedImage) {
+      setSelectedImagePreview(null);
+      return;
+    }
+    const preview = URL.createObjectURL(selectedImage);
+    setSelectedImagePreview(preview);
+    return () => URL.revokeObjectURL(preview);
+  }, [selectedImage]);
+
   const saveConfig = async (path: string, payload: Record<string, number>) => {
     setSaving(true);
     setError("");
@@ -159,31 +249,67 @@ export default function AdminRewardsPanel({ token }: { token: string }) {
     }
   };
 
+  const saveCreditsPerPeso = () => {
+    const value = Number(creditsPerPeso);
+    if (creditsPerPeso.trim() === "" || !Number.isSafeInteger(value) || value < 1 || value > 1_000_000) {
+      setError("Credits per peso must be a whole number from 1 to 1,000,000.");
+      return;
+    }
+    void saveConfig("/api/admin/config/credits-per-peso", { creditsPerPeso: value });
+  };
+
   const submitOffer = async (event: React.FormEvent) => {
     event.preventDefault();
+    let endsOnUtc = "";
+    if (form.endsOn) {
+      try {
+        endsOnUtc = manilaInputToUtc(form.endsOn);
+      } catch (reason) {
+        setError(reason instanceof Error ? reason.message : "Enter a valid end date and time.");
+        return;
+      }
+      if (new Date(endsOnUtc).getTime() <= Date.now()) {
+        setError("End date and time must be after the current time (Asia/Manila).");
+        return;
+      }
+      if (form.startsOn) {
+        const startsAt = new Date(`${form.startsOn}T00:00:00+08:00`);
+        if (new Date(endsOnUtc).getTime() <= startsAt.getTime()) {
+          setError("End date and time must be after the start date.");
+          return;
+        }
+      }
+    }
     setSaving(true);
     setError("");
     try {
-      const payload = {
-        ...form,
-        pricePhp: Number(form.pricePhp),
-        quantityAvailable: form.quantityAvailable,
-        maxPerUser: Number(form.maxPerUser),
-        startsOn: form.startsOn || null,
-        endsOn: form.endsOn || null,
-      };
+      const payload = new FormData();
+      payload.set("title", form.title);
+      payload.set("description", form.description);
+      payload.set("terms", form.terms);
+      payload.set("pricePhp", form.pricePhp);
+      payload.set("quantityAvailable", form.quantityAvailable);
+      payload.set("maxPerUser", form.maxPerUser);
+      payload.set("startsOn", form.startsOn);
+      payload.set("endsOn", endsOnUtc);
+      if (!(form.status === "expired" || form.status === "ended")) payload.set("status", form.status);
+      if (selectedImage) payload.set("image", selectedImage);
+      if (editingId !== null && removeCurrentImage) payload.set("removeImage", "true");
       const response = await fetch(`${API}/api/admin/rewards/offers${editingId === null ? "" : `/${editingId}`}`, {
         method: editingId === null ? "POST" : "PATCH",
-        headers: authHeaders(true),
-        body: JSON.stringify(payload),
+        headers: authHeaders(),
+        body: payload,
       });
       const body = await response.json();
-      if (!response.ok) throw new Error(body.error ?? `Could not save reward (${response.status}).`);
+      if (!response.ok) throw new Error(body.error ?? `Could not save offer (${response.status}).`);
       setForm(emptyForm());
       setEditingId(null);
+      setSelectedImage(null);
+      setRemoveCurrentImage(false);
+      if (imageInputRef.current) imageInputRef.current.value = "";
       await load();
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "Could not save reward.");
+      setError(reason instanceof Error ? reason.message : "Could not save offer.");
     } finally {
       setSaving(false);
     }
@@ -191,6 +317,8 @@ export default function AdminRewardsPanel({ token }: { token: string }) {
 
   const editOffer = (offer: RewardOffer) => {
     setEditingId(offer.id);
+    setSelectedImage(null);
+    setRemoveCurrentImage(false);
     setForm({
       title: offer.title,
       image: offer.image ?? "",
@@ -200,9 +328,53 @@ export default function AdminRewardsPanel({ token }: { token: string }) {
       quantityAvailable: offer.quantityAvailable === null ? "" : String(offer.quantityAvailable),
       maxPerUser: String(offer.maxPerUser),
       startsOn: offer.startsOn ?? "",
-      endsOn: offer.endsOn ?? "",
-      status: offer.status,
+      endsOn: offerEndToManilaInput(offer.endsOn),
+      status: offer.effectiveStatus === "expired" ? "expired" : offer.status,
     });
+  };
+
+  const clearOfferForm = () => {
+    setEditingId(null);
+    setForm(emptyForm());
+    setSelectedImage(null);
+    setRemoveCurrentImage(false);
+    if (imageInputRef.current) imageInputRef.current.value = "";
+  };
+
+  const chooseImage = (file: File | undefined) => {
+    if (!file) return;
+    const allowedTypes = ["image/png", "image/jpeg", "image/webp"];
+    if (!allowedTypes.includes(file.type)) {
+      setError("Choose a PNG, JPG, JPEG, or WEBP image.");
+      return;
+    }
+    if (file.size > 2 * 1024 * 1024) {
+      setError("Image must be 2 MB or smaller.");
+      return;
+    }
+    setError("");
+    setSelectedImage(file);
+    setRemoveCurrentImage(false);
+  };
+
+  const deleteOffer = async (offer: RewardOffer) => {
+    if (!window.confirm(`Delete offer "${offer.title}"? This cannot be undone.`)) return;
+    setSaving(true);
+    setError("");
+    try {
+      const response = await fetch(`${API}/api/admin/rewards/offers/${offer.id}`, {
+        method: "DELETE",
+        headers: authHeaders(),
+      });
+      const body = await response.json();
+      if (!response.ok) throw new Error(body.error ?? `Could not delete offer (${response.status}).`);
+      if (editingId === offer.id) clearOfferForm();
+      await load();
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Could not delete offer.");
+    } finally {
+      setSaving(false);
+    }
   };
 
   const setOfferStatus = async (offer: RewardOffer, status: OfferStatus) => {
@@ -219,6 +391,65 @@ export default function AdminRewardsPanel({ token }: { token: string }) {
       await load();
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Could not update reward.");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const openReactivateDialog = (offer: RewardOffer) => {
+    setReactivationError("");
+    setReactivatingOffer(offer);
+    setReactivateEndOn("");
+    setReactivateNoEnd(false);
+    setReactivateQuantity(offer.quantityAvailable === null ? "" : String(offer.quantityAvailable));
+  };
+
+  const reactivateOffer = async () => {
+    if (!reactivatingOffer) return;
+    let endsOn: string | null = null;
+    if (!reactivateNoEnd) {
+      if (!reactivateEndOn) {
+        setReactivationError("Choose a new end date and time or select no end date.");
+        return;
+      }
+      try {
+        endsOn = manilaInputToUtc(reactivateEndOn);
+      } catch (reason) {
+        setReactivationError(reason instanceof Error ? reason.message : "Enter a valid end date and time.");
+        return;
+      }
+      if (new Date(endsOn).getTime() <= Date.now()) {
+        setReactivationError("End date and time must be after the current time (Asia/Manila).");
+        return;
+      }
+    }
+    setSaving(true);
+    setReactivationError("");
+    try {
+      const body: { endsOn: string | null; quantityAvailable?: number | null } = { endsOn };
+      if (reactivatingOffer.quantityAvailable !== null) {
+        if (reactivateQuantity.trim() === "") {
+          setReactivationError("Enter a quantity for this limited-stock offer.");
+          return;
+        }
+        const quantity = Number(reactivateQuantity);
+        if (!Number.isSafeInteger(quantity) || quantity < 0 || quantity > 1_000_000) {
+          setReactivationError("Quantity must be a whole number from 0 to 1,000,000.");
+          return;
+        }
+        body.quantityAvailable = quantity;
+      }
+      const response = await fetch(`${API}/api/admin/rewards/offers/${reactivatingOffer.id}/reactivate`, {
+        method: "POST",
+        headers: authHeaders(true),
+        body: JSON.stringify(body),
+      });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error ?? `Could not reactivate offer (${response.status}).`);
+      setReactivatingOffer(null);
+      await load();
+    } catch (reason) {
+      setReactivationError(reason instanceof Error ? reason.message : "Could not reactivate offer.");
     } finally {
       setSaving(false);
     }
@@ -251,6 +482,16 @@ export default function AdminRewardsPanel({ token }: { token: string }) {
 
   if (loading && !data) return <div style={{ color: "var(--admin-muted)", padding: 18 }}>Loading rewards...</div>;
 
+  const sortedOffers = [...(data?.offers ?? [])].sort((left, right) => {
+    const rank: Record<EffectiveOfferStatus, number> = {
+      active: 0, scheduled: 1, paused: 2, expired: 3, ended: 4, sold_out: 5,
+    };
+    return rank[left.effectiveStatus] - rank[right.effectiveStatus] || right.id - left.id;
+  });
+  const visibleOffers = sortedOffers.filter(offer =>
+    offerStatusFilter === "all" || offer.effectiveStatus === offerStatusFilter
+  );
+
   return (
     <div style={{
       display: "flex",
@@ -262,6 +503,7 @@ export default function AdminRewardsPanel({ token }: { token: string }) {
       overflowY: "auto",
       overscrollBehavior: "contain",
       WebkitOverflowScrolling: "touch",
+      textAlign: "left",
     }}>
       {error && <div role="alert" style={{ color: "var(--kiosk-danger-text)", fontSize: 13 }}>{error}</div>}
 
@@ -276,9 +518,13 @@ export default function AdminRewardsPanel({ token }: { token: string }) {
         <h2 style={sectionTitle}>Offer pricing settings</h2>
         <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(210px, 1fr))", gap: 10 }}>
           <label style={labelStyle}>Credits per ₱1
-            <input type="number" min={0.01} step={0.01} value={creditsPerPeso} onChange={event => setCreditsPerPeso(event.target.value)} style={inputStyle} />
-            <span style={helperText}>100 credits = ₱10 discount at the default rate.</span>
-            <button type="button" disabled={saving} onClick={() => void saveConfig("/api/admin/config/credits-per-peso", { creditsPerPeso: Number(creditsPerPeso) })} style={primaryButton}>Save conversion rate</button>
+            <input type="number" min={1} max={1000000} step={1} value={creditsPerPeso} onChange={event => setCreditsPerPeso(event.target.value)} style={inputStyle} />
+            <span style={helperText}>
+              {data
+                ? `Saved rate: ${data.creditsPerPeso} credits = ₱1; 100 credits = ₱${(Number(10000n / BigInt(data.creditsPerPeso)) / 100).toFixed(2)} discount.`
+                : "Loading saved conversion rate..."}
+            </span>
+            <button type="button" disabled={saving} onClick={saveCreditsPerPeso} style={primaryButton}>Save conversion rate</button>
           </label>
           <label style={labelStyle}>“New” badge duration (days)
             <input type="number" min={1} max={365} step={1} value={newBadgeDays} onChange={event => setNewBadgeDays(event.target.value)} style={inputStyle} />
@@ -297,9 +543,37 @@ export default function AdminRewardsPanel({ token }: { token: string }) {
           <label style={labelStyle}>Price (₱)
             <input required type="number" min={0} step={0.01} value={form.pricePhp} onChange={event => setForm({ ...form, pricePhp: event.target.value })} style={inputStyle} />
           </label>
-          <label style={labelStyle}>Image URL (optional)
-            <input type="url" value={form.image} onChange={event => setForm({ ...form, image: event.target.value })} style={inputStyle} />
-          </label>
+          <div style={{ ...labelStyle, gridColumn: "1 / -1" }}>
+            <span>Offer image (optional)</span>
+            <input
+              ref={imageInputRef}
+              type="file"
+              accept="image/png,image/jpeg,image/webp"
+              onChange={event => chooseImage(event.target.files?.[0])}
+              style={inputStyle}
+            />
+            {(selectedImagePreview || (form.image && !removeCurrentImage)) && (
+              <img
+                src={selectedImagePreview ?? getOfferImageSource(form.image)}
+                alt="Offer preview"
+                onError={handleOfferImageError}
+                style={{ width: "100%", maxWidth: 260, maxHeight: 150, objectFit: "contain", borderRadius: 7, background: "var(--admin-hover)" }}
+              />
+            )}
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+              <button type="button" onClick={() => imageInputRef.current?.click()} style={primaryButton}>
+                {selectedImage || (form.image && !removeCurrentImage) ? "Replace image" : "Choose image"}
+              </button>
+              {(selectedImage || (form.image && !removeCurrentImage)) && (
+                <button type="button" onClick={() => {
+                  setSelectedImage(null);
+                  setRemoveCurrentImage(editingId !== null);
+                  if (imageInputRef.current) imageInputRef.current.value = "";
+                }} style={primaryButton}>Remove image</button>
+              )}
+            </div>
+            <span style={helperText}>PNG, JPG, JPEG, or WEBP · maximum 2 MB</span>
+          </div>
           <label style={labelStyle}>Quantity (blank = unlimited)
             <input type="number" min={0} step={1} value={form.quantityAvailable} onChange={event => setForm({ ...form, quantityAvailable: event.target.value })} style={inputStyle} />
           </label>
@@ -309,10 +583,11 @@ export default function AdminRewardsPanel({ token }: { token: string }) {
           <label style={labelStyle}>Start date (optional)
             <input type="date" value={form.startsOn} onChange={event => setForm({ ...form, startsOn: event.target.value })} style={inputStyle} />
           </label>
-          <label style={labelStyle}>End date (optional)
-            <input type="date" value={form.endsOn} onChange={event => setForm({ ...form, endsOn: event.target.value })} style={inputStyle} />
+          <label style={labelStyle}>End date &amp; time (optional)
+            <input type="datetime-local" value={form.endsOn} onChange={event => setForm({ ...form, endsOn: event.target.value })} style={inputStyle} />
+            <span style={helperText}>Asia/Manila time. Leave blank for no expiry.</span>
           </label>
-          {editingId !== null && <label style={labelStyle}>Status
+          {editingId !== null && !["expired", "ended"].includes(data?.offers.find(offer => offer.id === editingId)?.effectiveStatus ?? "") && <label style={labelStyle}>Status
             <select value={form.status} onChange={event => setForm({ ...form, status: event.target.value as OfferStatus })} style={inputStyle}>
               <option value="active">Active</option><option value="paused">Paused</option><option value="ended">Ended</option>
             </select>
@@ -325,29 +600,54 @@ export default function AdminRewardsPanel({ token }: { token: string }) {
           </label>
           <div style={{ display: "flex", gap: 8, gridColumn: "1 / -1" }}>
             <button type="submit" disabled={saving} style={primaryButton}>{editingId === null ? "Create offer" : "Save changes"}</button>
-            {editingId !== null && <button type="button" disabled={saving} onClick={() => { setEditingId(null); setForm(emptyForm()); }} style={primaryButton}>Cancel edit</button>}
+            {editingId !== null && <button type="button" disabled={saving} onClick={clearOfferForm} style={primaryButton}>Cancel edit</button>}
           </div>
         </form>
       </section>
 
       <section style={sectionStyle}>
         <h2 style={sectionTitle}>Offers</h2>
+        <label style={{ ...labelStyle, maxWidth: 250 }}>Filter offers
+          <select value={offerStatusFilter} onChange={event => setOfferStatusFilter(event.target.value as OfferStatusFilter)} style={inputStyle}>
+            <option value="all">All</option>
+            <option value="active">Active</option>
+            <option value="scheduled">Scheduled</option>
+            <option value="paused">Paused</option>
+            <option value="expired">Expired</option>
+            <option value="ended">Ended</option>
+          </select>
+        </label>
         <div style={{ display: "grid", gap: 8 }}>
-          {data?.offers.length ? data.offers.map(offer => (
+          {visibleOffers.length ? visibleOffers.map(offer => (
             <article key={offer.id} style={cardStyle}>
               <div>
                 <strong style={{ color: "var(--admin-text)" }}>{offer.title}</strong>
-                <span style={{ marginLeft: 8, color: offer.status === "active" ? "var(--kiosk-success-text)" : "var(--admin-muted)", fontSize: 11 }}>{offer.status}</span>
+                <span style={{
+                  marginLeft: 8,
+                  color: offer.effectiveStatus === "active" ? "var(--kiosk-success-text)"
+                    : offer.effectiveStatus === "expired" || offer.effectiveStatus === "ended" ? "var(--kiosk-danger-text)"
+                      : "var(--admin-muted)",
+                  fontSize: 11,
+                  fontWeight: 700,
+                }}>
+                  {offer.effectiveStatus === "expired"
+                    ? `Expired: ${formatOfferEnd(offer.endsOn)}`
+                    : offer.effectiveStatus}
+                </span>
                 <div style={helperText}>₱{offer.pricePhp.toFixed(2)} · {offer.quantityAvailable === null ? "Unlimited stock" : `${offer.quantityAvailable} in stock`} · max {offer.maxPerUser}/user</div>
-                <div style={helperText}>Listed: {offer.listedAt ? new Date(`${offer.listedAt.replace(" ", "T")}Z`).toLocaleString() : "not listed"}</div>
+                <div style={helperText}>Listed: {offer.listedAt ? formatManilaTimestamp(offer.listedAt) : "not listed"}</div>
+                <img src={getOfferImageSource(offer.image)} alt="" onError={handleOfferImageError} style={{ width: 100, height: 64, objectFit: "cover", borderRadius: 6, marginTop: 6 }} />
               </div>
               <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
                 <button type="button" onClick={() => editOffer(offer)} style={primaryButton}>Edit</button>
-                <button type="button" disabled={saving} onClick={() => void setOfferStatus(offer, offer.status === "active" ? "paused" : "active")} style={primaryButton}>{offer.status === "active" ? "Pause" : "Activate / relist"}</button>
-                {offer.status !== "ended" && <button type="button" disabled={saving} onClick={() => void setOfferStatus(offer, "ended")} style={primaryButton}>End</button>}
+                {offer.effectiveStatus === "expired" || offer.effectiveStatus === "ended"
+                  ? <button type="button" disabled={saving} onClick={() => openReactivateDialog(offer)} style={primaryButton}>Reactivate</button>
+                  : <button type="button" disabled={saving} onClick={() => void setOfferStatus(offer, offer.status === "active" ? "paused" : "active")} style={primaryButton}>{offer.status === "active" ? "Pause" : "Activate / relist"}</button>}
+                {offer.effectiveStatus !== "ended" && <button type="button" disabled={saving} onClick={() => void setOfferStatus(offer, "ended")} style={primaryButton}>End</button>}
+                <button type="button" disabled={saving} onClick={() => void deleteOffer(offer)} style={primaryButton}>Delete</button>
               </div>
             </article>
-          )) : <div style={helperText}>No offers have been created.</div>}
+          )) : <div style={helperText}>{data?.offers.length ? "No offers match this filter." : "No offers have been created."}</div>}
         </div>
       </section>
 
@@ -387,6 +687,45 @@ export default function AdminRewardsPanel({ token }: { token: string }) {
           ))}
         </div>
       </section>}
+      {reactivatingOffer && (
+        <div role="dialog" aria-modal="true" aria-labelledby="reactivate-offer-title" style={{
+          position: "fixed", inset: 0, zIndex: 12000, background: "rgba(0, 0, 0, 0.62)",
+          display: "grid", placeItems: "center", padding: 18,
+        }}>
+          <div style={{
+            width: "min(100%, 430px)", display: "grid", gap: 12, padding: 18,
+            borderRadius: 12, border: "1px solid var(--admin-border-strong)",
+            background: "var(--admin-surface)", color: "var(--admin-text)",
+          }}>
+            <h2 id="reactivate-offer-title" style={{ ...sectionTitle, marginBottom: 0 }}>
+              Reactivate {reactivatingOffer.title}
+            </h2>
+            <label style={labelStyle}>New end date &amp; time (Asia/Manila)
+              <input
+                type="datetime-local"
+                value={reactivateEndOn}
+                disabled={reactivateNoEnd}
+                onChange={event => setReactivateEndOn(event.target.value)}
+                style={inputStyle}
+              />
+            </label>
+            <label style={{ display: "flex", gap: 8, alignItems: "center", color: "var(--admin-muted)", fontSize: 12 }}>
+              <input type="checkbox" checked={reactivateNoEnd} onChange={event => setReactivateNoEnd(event.target.checked)} />
+              No end date
+            </label>
+            {reactivatingOffer.quantityAvailable !== null && (
+              <label style={labelStyle}>Stock quantity
+                <input type="number" min={0} max={1000000} step={1} value={reactivateQuantity} onChange={event => setReactivateQuantity(event.target.value)} style={inputStyle} />
+              </label>
+            )}
+            {reactivationError && <div role="alert" style={{ color: "var(--kiosk-danger-text)", fontSize: 12 }}>{reactivationError}</div>}
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, flexWrap: "wrap" }}>
+              <button type="button" disabled={saving} onClick={() => setReactivatingOffer(null)} style={primaryButton}>Cancel</button>
+              <button type="button" disabled={saving} onClick={() => void reactivateOffer()} style={primaryButton}>Reactivate offer</button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
@@ -426,8 +765,8 @@ const sectionStyle: React.CSSProperties = {
   background: "var(--admin-surface)",
 };
 const sectionTitle: React.CSSProperties = { margin: "0 0 10px", color: "var(--admin-text)", fontSize: 16 };
-const helperText: React.CSSProperties = { color: "var(--admin-muted)", fontSize: 12, marginTop: 5, lineHeight: 1.5 };
-const labelStyle: React.CSSProperties = { color: "var(--admin-muted)", fontSize: 11, display: "grid", gap: 5 };
+const helperText: React.CSSProperties = { color: "var(--admin-muted)", fontSize: 12, marginTop: 5, lineHeight: 1.5, textAlign: "left" };
+const labelStyle: React.CSSProperties = { color: "var(--admin-muted)", fontSize: 11, display: "grid", gap: 5, minWidth: 0, alignContent: "start", alignItems: "stretch", textAlign: "left" };
 const cardStyle: React.CSSProperties = {
   border: "1px solid var(--admin-border)",
   borderRadius: 8,

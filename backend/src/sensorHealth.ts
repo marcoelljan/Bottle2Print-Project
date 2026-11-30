@@ -6,6 +6,7 @@ export type SensorId = "ir" | "capacitive" | "tof" | "loadcell" | "rfid" | "phot
 export type SerialStatus = "connected" | "disconnected" | "error";
 export type OverallStatus = "online" | "unresponsive" | "offline";
 export type SensorState = "ok" | "fault" | "unknown";
+export type PrinterOverride = "auto" | "enabled" | "disabled";
 
 const HEARTBEAT_STALE_MS = 12000; // tolerant of the 2-3s blocking loops in firmware
 const FAULT_THRESHOLD = 3;        // bad readings in a row before a fault is logged
@@ -31,6 +32,20 @@ for (const id of IDS) {
   faultStreak[id] = 0;
   faultLogged[id] = false;
 }
+db.prepare("INSERT OR IGNORE INTO system_config (key, value) VALUES ('printer_status', 'enabled')").run();
+db.prepare("INSERT OR IGNORE INTO system_config (key, value) VALUES ('printer_override', 'auto')").run();
+const storedPrinterStatus = db.prepare("SELECT value FROM system_config WHERE key = 'printer_status'").get() as { value: string } | undefined;
+const storedPrinterOverride = db.prepare("SELECT value FROM system_config WHERE key = 'printer_override'").get() as { value: string } | undefined;
+let printerStatus: "enabled" | "disabled" = storedPrinterStatus?.value === "disabled" ? "disabled" : "enabled";
+let printerOverride: PrinterOverride = storedPrinterOverride?.value === "enabled" || storedPrinterOverride?.value === "disabled"
+  ? storedPrinterOverride.value
+  : "auto";
+if (printerOverride !== "auto" && printerStatus !== printerOverride) {
+  printerStatus = printerOverride;
+  db.prepare("UPDATE system_config SET value = ? WHERE key = 'printer_status'").run(printerStatus);
+}
+let printerGoodStreak = 0;
+let printerReason: string | null = printerStatus === "disabled" ? "Printer is temporarily unavailable." : null;
 
 try {
   db.exec(`
@@ -91,10 +106,32 @@ export function recordSensorActivity(id: SensorId, detail?: string, state: Senso
   health[id] = { lastSeen: Date.now(), lastDetail: detail ?? null, state };
 
   if (state === "fault") {
+    if (id === "printer") {
+      printerGoodStreak = 0;
+      if (printerOverride === "auto" && printerStatus !== "disabled" && faultStreak[id] + 1 >= FAULT_THRESHOLD) {
+        printerStatus = "disabled";
+        printerReason = detail ?? "Printer is temporarily unavailable.";
+        db.prepare("UPDATE system_config SET value = 'disabled' WHERE key = 'printer_status'").run();
+      }
+    }
     faultStreak[id]++;
     if (faultStreak[id] >= FAULT_THRESHOLD && !faultLogged[id]) {
       faultLogged[id] = true;
       logSystem("SENSOR_FAULT", `${SENSOR_NAMES[id]}: ${detail ?? "fault"} (${FAULT_THRESHOLD} bad readings in a row)`);
+    }
+  } else if (id === "printer") {
+    printerGoodStreak++;
+    faultStreak[id] = 0;
+    if (printerGoodStreak >= FAULT_THRESHOLD) {
+      if (faultLogged[id]) {
+        faultLogged[id] = false;
+        logSystem("SENSOR_RECOVERED", `${SENSOR_NAMES[id]} reading normally again`);
+      }
+      if (printerOverride === "auto" && printerStatus === "disabled") {
+        printerStatus = "enabled";
+        printerReason = null;
+        db.prepare("UPDATE system_config SET value = 'enabled' WHERE key = 'printer_status'").run();
+      }
     }
   } else {
     faultStreak[id] = 0;
@@ -103,6 +140,33 @@ export function recordSensorActivity(id: SensorId, detail?: string, state: Senso
       logSystem("SENSOR_RECOVERED", `${SENSOR_NAMES[id]} reading normally again`);
     }
   }
+}
+
+export function getPrinterControlStatus() {
+  return {
+    status: printerStatus,
+    override: printerOverride,
+    reason: printerReason,
+    consecutiveBadReadings: faultStreak.printer,
+    consecutiveGoodReadings: printerGoodStreak,
+  };
+}
+
+export function setPrinterOverride(override: PrinterOverride) {
+  printerOverride = override;
+  db.prepare("UPDATE system_config SET value = ? WHERE key = 'printer_override'").run(override);
+  if (override === "disabled") {
+    printerStatus = "disabled";
+    printerReason = "Printing is temporarily unavailable.";
+  } else if (override === "enabled") {
+    printerStatus = "enabled";
+    printerReason = null;
+  } else {
+    printerGoodStreak = 0;
+    printerReason = printerStatus === "disabled" ? "Waiting for three consecutive healthy printer checks." : null;
+  }
+  db.prepare("UPDATE system_config SET value = ? WHERE key = 'printer_status'").run(printerStatus);
+  return getPrinterControlStatus();
 }
 
 export function recordHeartbeat() {
@@ -175,16 +239,17 @@ export function getSensorStatus() {
       connectedSince: serialConnectedSince,
       lastHeartbeat: lastHeartbeatAt,
     },
+    printer: getPrinterControlStatus(),
     sensors: health,
     bin: { distanceCm: binDistanceCm, updatedAt: binUpdatedAt, fillPercent: binFillPercent() },
   };
 }
 
-export function printerReady(): Promise<{ ok: boolean; reason?: string }> {
+function checkPrinterHardware(): Promise<{ ok: boolean; reason?: string }> {
   return new Promise(resolve => {
     exec("lpstat -l -p", { timeout: 5000 }, (err, stdout) => {
       const out = String(stdout || "");
-      if (err && !out) return resolve({ ok: false, reason: "The print service is not responding." });
+      if (err) return resolve({ ok: false, reason: "The print service is not responding." });
       if (!/printer /i.test(out)) return resolve({ ok: false, reason: "No printer is installed." });
       if (/disabled|stopped|paused/i.test(out)) return resolve({ ok: false, reason: "The printer is turned off or disabled." });
       if (/waiting for printer to become available|unable to open/i.test(out)) return resolve({ ok: false, reason: "The printer is not connected." });
@@ -197,8 +262,15 @@ export function printerReady(): Promise<{ ok: boolean; reason?: string }> {
   });
 }
 
+export async function printerReady(): Promise<{ ok: boolean; reason?: string }> {
+  if (printerStatus === "disabled") {
+    return { ok: false, reason: printerReason ?? "Printing is temporarily unavailable." };
+  }
+  return checkPrinterHardware();
+}
+
 async function pollPrinter() {
-  const r = await printerReady();
+  const r = await checkPrinterHardware();
   if (r.ok) recordSensorActivity("printer", "Ready");
   else recordSensorActivity("printer", r.reason ?? "Not ready", "fault");
 }

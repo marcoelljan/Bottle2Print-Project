@@ -3,6 +3,7 @@ import BackButton from "../components/BackButton";
 import RFIDprompt from "../components/RFIDprompt";
 import PINpad from "../components/Pinpad";
 import { API } from "../config";
+import { getOfferImageSource, handleOfferImageError } from "../offerImage";
 import { AlertTriangleIcon, CreditCardIcon, PrintIcon, RecyclingIcon } from "../components/KioskIcons";
 import KioskThemeToggle from "../components/KioskThemeToggle";
 
@@ -155,7 +156,31 @@ export default function CheckBalanceScreen({
       })
       .finally(() => { if (active) setRewardsLoading(false); });
     return () => { active = false; };
-  }, [user?.rfid, user?.credits]);
+  }, [user?.rfid]);
+
+  useEffect(() => {
+    if (!user) return;
+    let active = true;
+    const timer = window.setInterval(async () => {
+      try {
+        const response = await fetch(`${API}/api/rewards?rfid=${encodeURIComponent(user.rfid)}`);
+        const body = await response.json();
+        if (!response.ok) throw new Error(body.error ?? `Could not refresh offers (${response.status}).`);
+        if (!active) return;
+        setRewards(body as UserRewards);
+        setUser(current => current && current.credits !== body.availableCredits
+          ? { ...current, credits: body.availableCredits }
+          : current);
+        setRewardsError("");
+      } catch (error) {
+        if (active) setRewardsError(error instanceof Error ? error.message : "Could not refresh offers.");
+      }
+    }, 60_000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [user?.rfid]);
 
   useEffect(() => {
     if (!user || !rewards) return;
@@ -267,10 +292,24 @@ export default function CheckBalanceScreen({
     const id = setInterval(async () => {
       try {
         const r = await fetch(`${API}/api/user/${rfid}`);
-        if (!r.ok) return;
-        const fresh = await r.json();
-        if (fresh.credits !== creditsRef.current) handleIdentified(fresh);
-      } catch {}
+        if (r.ok) {
+          const fresh = await r.json();
+          if (fresh.credits !== creditsRef.current) handleIdentified(fresh);
+        }
+      } catch (error) {
+        console.error("Could not refresh kiosk balance.", error);
+      }
+      try {
+        const response = await fetch(`${API}/api/rewards?rfid=${encodeURIComponent(rfid)}`);
+        const fresh = await response.json();
+        if (!response.ok) throw new Error(fresh.error ?? `Could not refresh offers (${response.status}).`);
+        setRewards(fresh as UserRewards);
+        setUser(current => current && current.credits !== fresh.availableCredits
+          ? { ...current, credits: fresh.availableCredits }
+          : current);
+      } catch (error) {
+        console.error("Could not refresh the saved credits-per-peso rate.", error);
+      }
     }, 5000);
     return () => clearInterval(id);
   }, [user?.rfid]);
@@ -375,6 +414,22 @@ export default function CheckBalanceScreen({
     setTransferLoading(false);
   };
 
+  const validCreditsPerPeso = rewards !== null
+    && Number.isSafeInteger(rewards.creditsPerPeso)
+    && rewards.creditsPerPeso >= 1
+      ? rewards.creditsPerPeso
+      : null;
+  const availableCredits = rewards?.availableCredits ?? user?.credits ?? 0;
+  const pesoEquivalent = validCreditsPerPeso !== null && Number.isSafeInteger(availableCredits)
+    ? (Number((BigInt(availableCredits) * 100n) / BigInt(validCreditsPerPeso)) / 100).toFixed(2)
+    : null;
+  const cheapestOfferCredits = validCreditsPerPeso !== null && rewards?.offers.length
+    ? Math.min(...rewards.offers.map(offer => {
+      const priceCents = Math.round(offer.pricePhp * 100);
+      return Number((BigInt(priceCents) * BigInt(validCreditsPerPeso) + 99n) / 100n);
+    }))
+    : null;
+
   return (
     <div style={fullScreen}>
       <BackButton onBack={onBack} />
@@ -400,15 +455,32 @@ export default function CheckBalanceScreen({
               {/* profile card */}
               <div style={profileCard}>
                 <div style={avatar}>{user.name.charAt(0).toUpperCase()}</div>
-                <div style={{ flex: 1 }}>
+                <div style={{ flex: 1, minWidth: 0 }}>
                   <div style={{ fontWeight: 700, fontSize: 18 }}>{user.name}</div>
                   <div style={{ fontSize: 12, color: "var(--kiosk-muted-low)", marginTop: 2 }}>ID: {user.studentId || "Not set"}</div>
                   <div style={{ fontSize: 11, color: "var(--kiosk-muted-faint)", marginTop: 2 }}>RFID: {user.rfid}</div>
                 </div>
-                <div style={{ textAlign: "right" }}>
+                <div style={{ textAlign: "right", minWidth: 0 }}>
                   <div style={{ fontSize: 11, color: "var(--kiosk-muted-low)" }}>Available credits</div>
-                  <div style={{ fontSize: 40, fontWeight: 800, color: "var(--kiosk-accent-text)", lineHeight: 1.1 }}>{user.credits}</div>
-                  <div style={{ fontSize: 11, color: "var(--kiosk-muted-dim)" }}>credits</div>
+                  <div style={{ fontSize: 28, fontWeight: 800, color: "var(--kiosk-accent-text)", lineHeight: 1.2 }}>{availableCredits} credits</div>
+                  <div style={{ fontSize: 14, color: "var(--kiosk-muted)", marginTop: 2 }}>
+                    ≈ ₱{pesoEquivalent ?? "—"}
+                  </div>
+                  {validCreditsPerPeso !== null && (
+                    <div style={{ fontSize: 11, color: "var(--kiosk-muted-dim)", marginTop: 3 }}>
+                      {validCreditsPerPeso} credits = ₱1
+                    </div>
+                  )}
+                  {validCreditsPerPeso !== null && availableCredits < validCreditsPerPeso && (
+                    <div style={{ fontSize: 11, color: "var(--kiosk-muted-low)", marginTop: 4 }}>
+                      You need {validCreditsPerPeso - availableCredits} more credits to reach ₱1.00.
+                    </div>
+                  )}
+                  {cheapestOfferCredits !== null && availableCredits < cheapestOfferCredits && (
+                    <div style={{ fontSize: 11, color: "var(--kiosk-muted-low)", marginTop: 4 }}>
+                      Next offer available at {cheapestOfferCredits} credits.
+                    </div>
+                  )}
                 </div>
               </div>
 
@@ -444,7 +516,9 @@ export default function CheckBalanceScreen({
                   <div>
                     <div style={{ fontSize: 17, fontWeight: 800, color: "var(--kiosk-text)" }}>Available Offers</div>
                     <div style={{ fontSize: 12, color: "var(--kiosk-muted-low)", marginTop: 4 }}>
-                      Choose how many credits to apply. {rewards?.creditsPerPeso ?? 10} credits = ₱1 discount. Payment and pickup are confirmed by the organization.
+                      Choose how many credits to apply. {validCreditsPerPeso !== null
+                        ? `${validCreditsPerPeso} credits = ₱1 discount.`
+                        : "Loading saved conversion rate."} Payment and pickup are confirmed by the organization.
                     </div>
                   </div>
                   <div style={{ textAlign: "right", color: "var(--kiosk-muted-low)", fontSize: 12 }}>
@@ -470,7 +544,7 @@ export default function CheckBalanceScreen({
                 <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(230px, 1fr))", gap: 8, marginTop: 12 }}>
                   {rewards?.offers.length ? rewards.offers.map(offer => (
                     <article key={offer.id} style={{ border: "1px solid var(--kiosk-border)", borderRadius: 9, padding: 11 }}>
-                      {offer.image && <img src={offer.image} alt={offer.title} style={{ width: "100%", maxHeight: 140, objectFit: "cover", borderRadius: 7, marginBottom: 8 }} />}
+                      <img src={getOfferImageSource(offer.image)} alt={offer.title} onError={handleOfferImageError} style={{ width: "100%", maxHeight: 140, objectFit: "cover", borderRadius: 7, marginBottom: 8 }} />
                       <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
                         <div style={{ fontWeight: 700, color: "var(--kiosk-text)" }}>{offer.title}</div>
                         {offer.isNew && <span style={{ height: "fit-content", borderRadius: 10, padding: "2px 7px", background: "#f0a500", color: "#171717", fontSize: 10, fontWeight: 800 }}>NEW</span>}
@@ -864,7 +938,7 @@ const scrollWrap: React.CSSProperties = {
 };
 const profileCard: React.CSSProperties = {
   background: "var(--kiosk-surface)", border: "1px solid var(--kiosk-border)", borderRadius: 14,
-  padding: "20px 24px", display: "flex", alignItems: "center", gap: 16,
+  padding: "20px 24px", display: "flex", alignItems: "center", gap: 16, flexWrap: "wrap",
 };
 const avatar: React.CSSProperties = {
   width: 52, height: 52, borderRadius: "50%", background: "var(--kiosk-accent-text)",

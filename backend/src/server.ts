@@ -12,11 +12,11 @@ import { ReadlineParser } from "@serialport/parser-readline";
 import { db } from "./db";
 import userRoutes from "./routes/user";
 import printRoutes from "./routes/print";
-import adminRoutes from "./routes/admin";
+import adminRoutes, { expireOffersAutomatically } from "./routes/admin";
 import feedbackRoutes from "./routes/feedback";
 import { setWss } from "./wsHub";
 import { isGuestActive, startGuestSession, addGuestCredit, getGuestCredits, touchGuest, endGuestSession } from "./guestSession";
-import { recordSensorActivity, setSerialStatus, recordHeartbeat, startHealthWatch, recordBinLevel, recordIdleStatus, recordStorageResult } from "./sensorHealth";
+import { getSensorStatus, recordSensorActivity, setSerialStatus, recordHeartbeat, startHealthWatch, recordBinLevel, recordIdleStatus, recordStorageResult } from "./sensorHealth";
 import { getCalibration, classifyBottle, tofInUse } from "./sensorConfig";
 import { registerBusyCheck } from "./kioskState";
 import { markVerified } from "./pinAuth";
@@ -51,6 +51,18 @@ setInterval(() => {
     expireOverdueCards(db).forEach(broadcastCardStatus);
   } catch (error) {
     console.error("Could not expire overdue RFID cards:", error);
+  }
+}, 60 * 1000).unref();
+try {
+  expireOffersAutomatically();
+} catch (error) {
+  console.error("Could not expire scheduled offers:", error);
+}
+setInterval(() => {
+  try {
+    expireOffersAutomatically();
+  } catch (error) {
+    console.error("Could not expire scheduled offers:", error);
   }
 }, 60 * 1000).unref();
 
@@ -291,6 +303,7 @@ const app = express();
 app.set("trust proxy", "loopback");   // so req.ip is the real device behind Tailscale Serve
 app.use(cors());
 app.use(express.json({ limit: "50mb" }));
+app.use("/uploads/offers", express.static(path.join(__dirname, "..", "uploads", "offers")));
 // Kiosk-only routes: refused for anyone who is not the kiosk's own browser
 app.use(["/api/user", "/api/session", "/api/deposit"], localOnly);
 app.use(["/api/print", "/api/count-pages", "/upload", "/api/feedback", "/api/kiosk"], directOnly);
@@ -310,8 +323,12 @@ app.get("/api/mode", (_req, res) => res.json({ mode: kioskMode }));
 
 app.get("/api/kiosk/controls", (_req, res) => {
   const jam = getJam();
+  const printer = getSensorStatus().printer;
+  const controls = getControls().map(c => c.feature === "print" && printer.status === "disabled"
+    ? { ...c, disabled: true, message: "Printing is temporarily unavailable." }
+    : { feature: c.feature, disabled: c.disabled, message: c.message });
   res.json([
-    ...getControls().map(c => ({ feature: c.feature, disabled: c.disabled, message: c.message })),
+    ...controls,
     { feature: "jam", disabled: jam.active, message: "A bottle is stuck in the chute. Deposits are unavailable until staff clears it." },
   ]);
 });

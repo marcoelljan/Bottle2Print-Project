@@ -23,6 +23,7 @@ import {
 } from "../cardExpiry";
 import { broadcast } from "../wsHub";
 import { calculateRewardPricing } from "../rewardPricing";
+import { getEffectiveOfferStatus, type StoredOfferStatus } from "../offerStatus";
 
 const router = Router();
 const PIN_MAX_ATTEMPTS = 3;
@@ -47,10 +48,20 @@ router.get("/api/user/search", (req, res) => {
   res.json(users);
 });
 
-function rewardConfig(key: string, fallback: number): number {
+function rewardConfig(key: string, fallback?: number): number {
   const row = db.prepare("SELECT value FROM system_config WHERE key = ?").get(key) as { value: string } | undefined;
   const value = Number(row?.value);
-  return Number.isFinite(value) && value > 0 ? value : fallback;
+  if (Number.isFinite(value) && value > 0) return value;
+  if (fallback !== undefined) return fallback;
+  throw new Error("The credits-per-peso setting is missing or invalid.");
+}
+
+function getCreditsPerPeso(): number {
+  const value = rewardConfig("credits_per_peso");
+  if (!Number.isSafeInteger(value)) {
+    throw new Error("The credits-per-peso setting must be a whole number.");
+  }
+  return value;
 }
 
 function requireRewardRfid(rfid: unknown, res: import("express").Response): rfid is string {
@@ -68,20 +79,19 @@ function requireRewardRfid(rfid: unknown, res: import("express").Response): rfid
 }
 
 function getActiveReward(id: number) {
-  return db.prepare(`
+  const offer = db.prepare(`
     SELECT id, title, description, terms, image, price_php AS pricePhp,
            quantity_available AS quantityAvailable, max_per_user AS maxPerUser,
-           starts_on AS startsOn, ends_on AS endsOn, listed_at AS listedAt
+           starts_on AS startsOn, ends_on AS endsOn, listed_at AS listedAt, status
     FROM reward_offers
-    WHERE id = ? AND status = 'active'
-      AND (starts_on IS NULL OR starts_on <= date('now', '+8 hours'))
-      AND (ends_on IS NULL OR ends_on >= date('now', '+8 hours'))
-      AND (quantity_available IS NULL OR quantity_available > 0)
-  `).get(id) as {
+    WHERE id = ?
+  `).get(id) as ({
     id: number; title: string; description: string; terms: string; image: string | null;
     pricePhp: number; quantityAvailable: number | null; maxPerUser: number;
-    startsOn: string | null; endsOn: string | null; listedAt: string | null;
-  } | undefined;
+    startsOn: string | null; endsOn: string | null; listedAt: string | null; status: StoredOfferStatus;
+  } | undefined);
+  if (!offer || getEffectiveOfferStatus(offer) !== "active") return undefined;
+  return offer;
 }
 
 router.get("/api/user/rewards/offers", (_req, res) => {
@@ -106,25 +116,30 @@ router.get("/api/rewards", (req, res) => {
   `).get(rfid) as { credits: number; cardStatus: string; cardExpiresAt: string | null } | undefined;
   if (!user) return res.status(404).json({ error: "User not found." });
 
-  const creditsPerPeso = rewardConfig("credits_per_peso", 10);
+  let creditsPerPeso: number;
+  try {
+    creditsPerPeso = getCreditsPerPeso();
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "The credits-per-peso setting is invalid.";
+    return res.status(500).json({ error: message });
+  }
   const newBadgeDays = rewardConfig("reward_new_badge_days", 7);
   const offers = db.prepare(`
     SELECT id, title, description, terms, image, price_php AS pricePhp,
            quantity_available AS quantityAvailable, max_per_user AS maxPerUser,
            starts_on AS startsOn, ends_on AS endsOn, listed_at AS listedAt,
+           status,
            CASE WHEN listed_at IS NOT NULL
              AND datetime(listed_at, '+' || ? || ' days') >= datetime('now')
              THEN 1 ELSE 0 END AS isNew
     FROM reward_offers
     WHERE status = 'active'
-      AND (starts_on IS NULL OR starts_on <= date('now', '+8 hours'))
-      AND (ends_on IS NULL OR ends_on >= date('now', '+8 hours'))
-      AND (quantity_available IS NULL OR quantity_available > 0)
     ORDER BY created_at DESC, id DESC
   `).all(newBadgeDays) as Array<{
     id: number; title: string; description: string; terms: string; image: string | null;
     pricePhp: number; quantityAvailable: number | null; maxPerUser: number;
-    startsOn: string | null; endsOn: string | null; listedAt: string | null; isNew: number;
+    startsOn: string | null; endsOn: string | null; listedAt: string | null;
+    status: StoredOfferStatus; isNew: number;
   }>;
   const redemptions = db.prepare(`
     SELECT id, reward_title AS rewardTitle, price_php AS pricePhp,
@@ -142,7 +157,7 @@ router.get("/api/rewards", (req, res) => {
     cardExpiresAt: user.cardExpiresAt,
     creditsPerPeso,
     newBadgeDays,
-    offers: offers.map(offer => ({
+    offers: offers.filter(offer => getEffectiveOfferStatus(offer) === "active").map(offer => ({
       ...offer,
       price_php: offer.pricePhp,
       listed_at: offer.listedAt,
@@ -167,9 +182,9 @@ router.post("/api/rewards/:id/preview", (req, res) => {
   const user = db.prepare("SELECT credits FROM users WHERE rfid = ?").get(rfid) as { credits: number } | undefined;
   if (!user) return res.status(404).json({ error: "User not found." });
   const offer = getActiveReward(id);
-  if (!offer) return res.status(404).json({ error: "This reward is no longer available." });
+  if (!offer) return res.status(404).json({ error: "This offer is no longer available." });
   try {
-    const pricing = calculateRewardPricing(offer.pricePhp, creditsApplied, rewardConfig("credits_per_peso", 10), user.credits);
+    const pricing = calculateRewardPricing(offer.pricePhp, creditsApplied, getCreditsPerPeso(), user.credits);
     return res.json({
       ...pricing,
       price_php: pricing.pricePhp,
@@ -224,7 +239,7 @@ router.post("/api/rewards/:id/redeem", (req, res) => {
       `).get(rfid, id, rfid, id) as { count: number };
       if (count.count >= offer.maxPerUser) throw new Error("REWARD_LIMIT_REACHED");
 
-      const creditsPerPeso = rewardConfig("credits_per_peso", 10);
+      const creditsPerPeso = getCreditsPerPeso();
       const pricing = calculateRewardPricing(offer.pricePhp, creditsApplied, creditsPerPeso, card.credits);
       if (creditsApplied > 0) consumeRfidCredits(db, rfid, creditsApplied, "reward_redemption", sessionId, "spent");
       const charged = db.prepare("UPDATE users SET credits = credits - ? WHERE rfid = ? AND credits >= ?")
@@ -279,7 +294,7 @@ router.post("/api/rewards/:id/redeem", (req, res) => {
     const messages: Record<string, string> = {
       USER_NOT_FOUND: "RFID user not found.",
       CARD_BLOCKED: "This RFID card is expired or flagged and cannot redeem rewards.",
-      REWARD_UNAVAILABLE: "This reward is no longer available.",
+      REWARD_UNAVAILABLE: "This offer is no longer available.",
       REWARD_LIMIT_REACHED: "You have reached the redemption limit for this reward.",
       INSUFFICIENT_CREDITS: "Your credit balance changed. Please review the reward and try again.",
       REDEMPTION_SESSION_CONFLICT: "This sessionId was already used for a different redemption.",

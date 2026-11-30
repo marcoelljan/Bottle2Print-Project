@@ -421,6 +421,13 @@ interface PrintPricing { bwCreditsPerPage: number; colorCreditsPerPage: number; 
 interface SensorStatus {
   overall: "online" | "unresponsive" | "offline";
   serverNow?: number;
+  printer?: {
+    status: "enabled" | "disabled";
+    override: "auto" | "enabled" | "disabled";
+    reason: string | null;
+    consecutiveBadReadings: number;
+    consecutiveGoodReadings: number;
+  };
   serial: {
     status: "connected" | "disconnected" | "error";
     error: string | null;
@@ -673,6 +680,8 @@ export default function AdminScreen({ theme, onToggleTheme }: Props) {
   const [debouncedQ, setDebouncedQ] = useState("");
 
   const [sensorStatus, setSensorStatus] = useState<SensorStatus | null>(null);
+  const [printerOverrideSaving, setPrinterOverrideSaving] = useState(false);
+  const [printerOverrideMessage, setPrinterOverrideMessage] = useState("");
   const [calForm, setCalForm]           = useState<SensorCalibration | null>(null);
   const [calMsg, setCalMsg]             = useState("");
   const [calSaving, setCalSaving]       = useState(false);
@@ -782,6 +791,26 @@ useEffect(() => {
       Authorization: `Bearer ${tk}`,
     },
   });
+};
+
+const updatePrinterOverride = async (override: "auto" | "enabled" | "disabled") => {
+  setPrinterOverrideSaving(true);
+  setPrinterOverrideMessage("");
+  try {
+    const response = await authFetch("/api/admin/printer-status", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ override }),
+    });
+    const body = await response.json();
+    if (!response.ok) throw new Error(body.error ?? "Could not update printer override.");
+    setSensorStatus(current => current ? { ...current, printer: body.printer } : current);
+    setPrinterOverrideMessage("Printer override updated.");
+  } catch (error) {
+    setPrinterOverrideMessage(error instanceof Error ? error.message : "Could not update printer override.");
+  } finally {
+    setPrinterOverrideSaving(false);
+  }
 };
 
 useEffect(() => {
@@ -1943,9 +1972,23 @@ const adjustCredits = async (mode: "add" | "remove") => {
         {tab === "cards" && verified && <AdminCardsPanel token={token ?? ""} />}
 
         {tab === "analytics" && (
-          <div style={{ width: "100%", minHeight: 0, flex: 1, overflowY: "auto", display: "flex", flexDirection: "column", gap: 16, paddingBottom: 12 }}>
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap", flexShrink: 0 }}>
-              <div>
+          <div style={{ width: "100%", minHeight: 0, flex: 1, overflowY: "auto", overflowX: "hidden", display: "flex", flexDirection: "column", gap: 16, paddingBottom: 12 }}>
+            <div style={{
+              position: "sticky",
+              top: 0,
+              zIndex: 20,
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 12,
+              flexWrap: "wrap",
+              flexShrink: 0,
+              padding: "4px 0 10px",
+              background: "var(--admin-bg)",
+              borderBottom: "1px solid var(--admin-border-strong)",
+              boxShadow: "0 5px 12px rgba(0, 0, 0, 0.12)",
+            }}>
+              <div style={{ flex: "1 0 auto" }}>
                 <div style={{ fontSize: 18, fontWeight: 700, color: "var(--admin-text)" }}>Actual</div>
                 <div style={{ fontSize: 12, color: "var(--admin-muted)" }}>
                   {analyticsView === "selected"
@@ -1955,7 +1998,7 @@ const adjustCredits = async (mode: "add" | "remove") => {
                     : `Last ${analyticsRange} ${analyticsRange === 1 ? "day" : "days"} · Asia/Manila`}
                 </div>
               </div>
-              <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "nowrap", maxWidth: "100%", overflowX: "auto", paddingBottom: 3 }}>
                 <select
                   aria-label="Analytics range"
                   value={analyticsRange}
@@ -3037,6 +3080,42 @@ const adjustCredits = async (mode: "add" | "remove") => {
                 })}
               </div>
             </div>
+
+            {sensorStatus.printer && (
+              <section style={{ ...adminStatCard, display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
+                <div>
+                  <div style={adminStatLabel}>PRINTER AVAILABILITY</div>
+                  <div style={{ fontSize: 14, fontWeight: 800, marginTop: 5, color: sensorStatus.printer.status === "enabled" ? "var(--kiosk-success-text)" : "var(--kiosk-danger-text)" }}>
+                    {sensorStatus.printer.status === "enabled" ? "Enabled" : "Disabled"}
+                  </div>
+                  <div style={{ fontSize: 11, color: "var(--admin-muted)", marginTop: 4 }}>
+                    {sensorStatus.printer.override === "auto"
+                      ? `Automatic · ${sensorStatus.printer.consecutiveBadReadings}/3 bad · ${sensorStatus.printer.consecutiveGoodReadings}/3 good checks`
+                      : `Manual override: ${sensorStatus.printer.override}`}
+                    {sensorStatus.printer.reason ? ` · ${sensorStatus.printer.reason}` : ""}
+                  </div>
+                </div>
+                <label style={{ display: "flex", alignItems: "center", gap: 8, color: "var(--admin-text)", fontSize: 12, fontWeight: 700 }}>
+                  Manual override
+                  <select
+                    value={sensorStatus.printer.override}
+                    disabled={printerOverrideSaving}
+                    onChange={event => {
+                      const override = event.target.value;
+                      if (override === "auto" || override === "enabled" || override === "disabled") {
+                        void updatePrinterOverride(override);
+                      }
+                    }}
+                    style={{ ...inputStyle, width: 150, minHeight: 36, padding: "6px 8px", fontSize: 12 }}
+                  >
+                    <option value="auto">Automatic</option>
+                    <option value="enabled">Force enabled</option>
+                    <option value="disabled">Force disabled</option>
+                  </select>
+                </label>
+                {printerOverrideMessage && <div role="status" style={{ width: "100%", fontSize: 12, color: printerOverrideMessage.includes("Could not") ? "var(--kiosk-danger-text)" : "var(--admin-muted)" }}>{printerOverrideMessage}</div>}
+              </section>
+            )}
 
             {/* Calibration */}
             {calForm && (

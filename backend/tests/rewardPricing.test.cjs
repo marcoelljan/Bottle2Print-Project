@@ -51,10 +51,19 @@ test("reward pricing rounds peso amounts to cents without allowing over-discount
   const result = calculateRewardPricing(19.99, 500, 10, 500);
   assert.equal(result.discountPhp, 19.99);
   assert.equal(result.amountDuePhp, 0);
-  assert.throws(() => calculateRewardPricing(19.99, 201, 10, 500), /cannot exceed 199/);
+  assert.equal(calculateRewardPricing(19.99, 200, 10, 500).discountPhp, 19.99);
+  assert.throws(() => calculateRewardPricing(19.99, 201, 10, 500), /cannot exceed 200/);
+});
+
+test("reward pricing always rounds the credit discount down to cents", () => {
+  assert.equal(calculateRewardPricing(50, 1, 3, 1).discountPhp, 0.33);
+  assert.equal(calculateRewardPricing(50, 2, 3, 2).discountPhp, 0.66);
+  assert.equal(calculateRewardPricing(50, 9, 10, 9).discountPhp, 0.9);
 });
 
 test("reward pricing rejects non-integer credits and invalid rates", () => {
   assert.throws(() => calculateRewardPricing(50, 1.5, 10, 30), /whole number/);
-  assert.throws(() => calculateRewardPricing(50, 0, 0, 30), /greater than zero/);
+  assert.throws(() => calculateRewardPricing(50, 0, 0, 30), /whole number greater than or equal to one/);
+  assert.throws(() => calculateRewardPricing(50, 0, 2.5, 30), /whole number greater than or equal to one/);
+  assert.throws(() => calculateRewardPricing(50, 31, 10, 30), /available balance of 30/);
 });

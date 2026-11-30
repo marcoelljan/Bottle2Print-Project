@@ -1,6 +1,9 @@
 import { Router } from "express";
 import bcrypt from "bcrypt";
 import crypto from "crypto";
+import fs from "fs";
+import path from "path";
+import multer from "multer";
 import nodemailer from "nodemailer";
 import { db } from "../db";
 import { exec } from "child_process";
@@ -10,7 +13,7 @@ import { runEmailBackup, getEmailBackupStatus, getEmailBackupSettings, saveEmail
 import { getControls, setControl, FEATURES } from "../kioskControls";
 import type { Feature } from "../kioskControls";
 import { isKioskBusy } from "../kioskState";
-import { getSensorStatus } from "../sensorHealth";
+import { getSensorStatus, setPrinterOverride, type PrinterOverride } from "../sensorHealth";
 import { getCalibration, updateCalibration, invalidateCalibrationCache } from "../sensorConfig";
 import { requestTofCal } from "../tofCal";
 import { clearVerified } from "../pinAuth";
@@ -26,10 +29,16 @@ import {
   expireRfidCredits,
   getReservedRewardCredits,
   grantRfidCredits,
-  isValidIsoDate,
   restoreRfidCredits,
   RFID_CREDIT_VALIDITY_DAYS,
 } from "../rfidCredits";
+import {
+  getEffectiveOfferStatus,
+  isValidOfferDateTime,
+  offerDateIsAfterNow,
+  parseOfferDate,
+  type StoredOfferStatus,
+} from "../offerStatus";
 import {
   createCardExpiryDate,
   expireCardIfOverdue,
@@ -52,6 +61,55 @@ import {
 } from "../forecast";
 
 const router = Router();
+const offerImageStorage = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 2 * 1024 * 1024, files: 1 },
+  fileFilter: (_req, file, callback) => {
+    const extension = path.extname(file.originalname).toLowerCase();
+    const allowedTypes: Record<string, string> = {
+      ".png": "image/png",
+      ".jpg": "image/jpeg",
+      ".jpeg": "image/jpeg",
+      ".webp": "image/webp",
+    };
+    if (allowedTypes[extension] !== file.mimetype) {
+      callback(new Error("Choose a PNG, JPG, JPEG, or WEBP image."));
+      return;
+    }
+    callback(null, true);
+  },
+});
+const offerImagesDirectory = path.join(__dirname, "..", "..", "uploads", "offers");
+
+function parseOfferImage(req: any, res: any, next: any) {
+  offerImageStorage.single("image")(req, res, (error: unknown) => {
+    if (!error) return next();
+    const message = error instanceof multer.MulterError && error.code === "LIMIT_FILE_SIZE"
+      ? "Image must be 2 MB or smaller."
+      : error instanceof Error ? error.message : "Could not read uploaded image.";
+    res.status(400).json({ error: message });
+  });
+}
+
+async function saveOfferImage(file: any): Promise<string | null> {
+  if (!file) return null;
+  const extension = path.extname(file.originalname).toLowerCase();
+  const fileName = `${crypto.randomUUID()}${extension}`;
+  await fs.promises.mkdir(offerImagesDirectory, { recursive: true });
+  await fs.promises.writeFile(path.join(offerImagesDirectory, fileName), file.buffer, { flag: "wx" });
+  return `/uploads/offers/${fileName}`;
+}
+
+async function deleteOfferImage(image: unknown) {
+  if (typeof image !== "string" || !image.startsWith("/uploads/offers/")) return;
+  const fileName = image.slice("/uploads/offers/".length);
+  if (!/^[0-9a-f-]+\.(png|jpg|jpeg|webp)$/i.test(fileName)) return;
+  try {
+    await fs.promises.unlink(path.join(offerImagesDirectory, fileName));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+}
 
 const transporter = nodemailer.createTransport({
   host: process.env.SMTP_HOST || "smtp.gmail.com",
@@ -88,6 +146,54 @@ function logActivity(adminUsername: string, action: string, details: string) {
   try {
     db.prepare("INSERT INTO activity_logs (admin_user, action, details) VALUES (?, ?, ?)").run(adminUsername, action, details);
   } catch (e) {}
+}
+
+function offerDateError(startsOn: string | null, endsOn: string | null): string | null {
+  if ((startsOn !== null && !isValidOfferDateTime(startsOn)) || (endsOn !== null && !isValidOfferDateTime(endsOn))) {
+    return "Offer start or end date and time is invalid.";
+  }
+  const start = parseOfferDate(startsOn, "start");
+  const end = parseOfferDate(endsOn, "end");
+  if (end && end.getTime() <= Date.now()) return "End date and time must be after the current time.";
+  if (start && end && end.getTime() <= start.getTime()) return "End date and time must be after the start date.";
+  return null;
+}
+
+export function expireOffersAutomatically(): number {
+  const candidates = db.prepare(`
+    SELECT id, title, status, starts_on AS startsOn, ends_on AS endsOn,
+           quantity_available AS quantityAvailable
+    FROM reward_offers
+    WHERE status IN ('active', 'paused') AND ends_on IS NOT NULL
+  `).all() as Array<{
+    id: number;
+    title: string;
+    status: StoredOfferStatus;
+    startsOn: string | null;
+    endsOn: string | null;
+    quantityAvailable: number | null;
+  }>;
+  const update = db.prepare(`
+    UPDATE reward_offers SET status = 'expired', updated_at = datetime('now')
+    WHERE id = ? AND status IN ('active', 'paused')
+  `);
+  const writeLog = db.prepare(
+    "INSERT INTO activity_logs (admin_user, action, details) VALUES ('system', 'OFFER_AUTO_EXPIRED', ?)",
+  );
+  let expiredCount = 0;
+  for (const offer of candidates) {
+    if (getEffectiveOfferStatus(offer) !== "expired") continue;
+    const changed = db.transaction(() => {
+      const result = update.run(offer.id);
+      if (result.changes === 1) {
+        writeLog.run(`Offer '${offer.title}' expired automatically`);
+        return true;
+      }
+      return false;
+    })();
+    if (changed) expiredCount++;
+  }
+  return expiredCount;
 }
 
 const LEGACY_ADMIN_PASSWORD_HASH = process.env.ADMIN_PASSWORD_HASH || "";
@@ -431,11 +537,23 @@ router.get("/api/admin/rewards", requireAuth, (_req, res) => {
     `).all();
     const creditsPerPesoRow = db.prepare("SELECT value FROM system_config WHERE key = 'credits_per_peso'").get() as { value: string } | undefined;
     const newBadgeDaysRow = db.prepare("SELECT value FROM system_config WHERE key = 'reward_new_badge_days'").get() as { value: string } | undefined;
+    const creditsPerPeso = Number(creditsPerPesoRow?.value);
+    if (!Number.isSafeInteger(creditsPerPeso) || creditsPerPeso < 1 || creditsPerPeso > 1000000) {
+      throw new Error("The credits-per-peso setting is missing or invalid.");
+    }
     res.json({
       creditValidityDays: RFID_CREDIT_VALIDITY_DAYS,
-      creditsPerPeso: Number(creditsPerPesoRow?.value ?? 10),
+      creditsPerPeso,
       newBadgeDays: Number(newBadgeDaysRow?.value ?? 7),
-      offers,
+      offers: offers.map((offer: any) => ({
+        ...offer,
+        effectiveStatus: getEffectiveOfferStatus({
+          status: offer.status as StoredOfferStatus,
+          startsOn: offer.startsOn,
+          endsOn: offer.endsOn,
+          quantityAvailable: offer.quantityAvailable,
+        }),
+      })),
       requests,
       redemptions,
     });
@@ -445,11 +563,14 @@ router.get("/api/admin/rewards", requireAuth, (_req, res) => {
   }
 });
 
-router.post("/api/admin/rewards/offers", requireAuth, (req: any, res) => {
+router.post("/api/admin/rewards/offers", requireAuth, parseOfferImage, async (req: any, res) => {
   const {
-    title, description = "", terms = "", image = "",
-    quantityAvailable = null, maxPerUser = 1, startsOn = null, endsOn = null,
+    title, description = "", terms = "", image: legacyImage = "",
+    quantityAvailable = null, maxPerUser = 1,
+    startsOn: startsOnInput = null, endsOn: endsOnInput = null,
   } = req.body ?? {};
+  const startsOn = startsOnInput === "" ? null : startsOnInput;
+  const endsOn = endsOnInput === "" ? null : endsOnInput;
   const priceInput = req.body?.pricePhp ?? req.body?.price_php;
   const cleanTitle = typeof title === "string" ? title.trim() : "";
   const status = req.body?.status ?? "active";
@@ -461,15 +582,19 @@ router.post("/api/admin/rewards/offers", requireAuth, (req: any, res) => {
   if (quantity !== null && (!Number.isSafeInteger(quantity) || quantity < 0 || quantity > 1000000)) {
     return res.status(400).json({ error: "Quantity must be blank for unlimited or a whole number from 0 to 1,000,000." });
   }
-  if (!Number.isFinite(price) || price < 0 || price > 1000000 || Math.abs(price * 100 - Math.round(price * 100)) > 1e-8) return res.status(400).json({ error: "Reward price must be a non-negative amount with at most two decimal places." });
-  if ((startsOn !== null && !isValidIsoDate(startsOn)) || (endsOn !== null && !isValidIsoDate(endsOn)) || (startsOn && endsOn && startsOn > endsOn)) {
-    return res.status(400).json({ error: "Offer dates must be valid and the end date cannot be before the start date." });
-  }
+  if (!Number.isFinite(price) || price < 0 || price > 1000000 || Math.abs(price * 100 - Math.round(price * 100)) > 1e-8) return res.status(400).json({ error: "Offer price must be a non-negative amount with at most two decimal places." });
+  const dateError = offerDateError(startsOn, endsOn);
+  if (dateError) return res.status(400).json({ error: dateError });
   if (!["active", "paused", "ended"].includes(status)) return res.status(400).json({ error: "Invalid offer status." });
-  if (typeof description !== "string" || description.length > 2000 || typeof terms !== "string" || terms.length > 2000 || typeof image !== "string" || image.length > 2000) {
+  if (typeof description !== "string" || description.length > 2000 || typeof terms !== "string" || terms.length > 2000 ||
+      typeof legacyImage !== "string" || legacyImage.length > 2000) {
     return res.status(400).json({ error: "Description and terms must be 2,000 characters or fewer." });
   }
+  let uploadedImage: string | null = null;
+  let imagePersisted = false;
   try {
+    uploadedImage = await saveOfferImage(req.file);
+    const image = uploadedImage ?? legacyImage.trim();
     const inserted = db.prepare(`
       INSERT INTO reward_offers
         (title, description, terms, image, price_php, listed_at, regular_price, discounted_price, credit_cost,
@@ -477,8 +602,15 @@ router.post("/api/admin/rewards/offers", requireAuth, (req: any, res) => {
       VALUES (?, ?, ?, ?, ?, CASE WHEN ? = 'active' THEN datetime('now') ELSE NULL END, ?, ?, 1, ?, ?, ?, ?, ?)
     `).run(cleanTitle, description.trim(), terms.trim(), image.trim(), price, status,
       price, price, quantity, perUser, startsOn, endsOn, req.admin.username);
+    imagePersisted = true;
     logActivity(req.admin.username, "CREATE_REWARD_OFFER", `Created reward offer #${inserted.lastInsertRowid}: ${cleanTitle}`);
-    if (status === "active") {
+    const newOfferStatus = getEffectiveOfferStatus({
+      status: status as StoredOfferStatus,
+      startsOn,
+      endsOn,
+      quantityAvailable: quantity,
+    });
+    if (newOfferStatus === "active") {
       broadcast({
         type: "reward_announcement",
         announcement_id: crypto.randomUUID(),
@@ -490,12 +622,76 @@ router.post("/api/admin/rewards/offers", requireAuth, (req: any, res) => {
     }
     res.status(201).json({ success: true, id: Number(inserted.lastInsertRowid) });
   } catch (error) {
+    if (uploadedImage && !imagePersisted) {
+      try { await deleteOfferImage(uploadedImage); }
+      catch (cleanupError) { console.error("Could not remove unreferenced offer image:", cleanupError); }
+    }
     const message = error instanceof Error ? error.message : "Could not create offer.";
     res.status(500).json({ error: message });
   }
 });
 
-router.patch("/api/admin/rewards/offers/:id", requireAuth, (req: any, res) => {
+router.post("/api/admin/rewards/offers/:id/reactivate", requireAuth, (req: any, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isSafeInteger(id) || id <= 0) return res.status(400).json({ error: "Invalid offer." });
+  const existing = db.prepare("SELECT * FROM reward_offers WHERE id = ?").get(id) as any;
+  if (!existing) return res.status(404).json({ error: "Offer not found." });
+  const effectiveStatus = getEffectiveOfferStatus({
+    status: existing.status as StoredOfferStatus,
+    startsOn: existing.starts_on,
+    endsOn: existing.ends_on,
+    quantityAvailable: existing.quantity_available,
+  });
+  if (effectiveStatus !== "expired" && effectiveStatus !== "ended") {
+    return res.status(409).json({ error: "Only expired or ended offers can be reactivated." });
+  }
+  if (!Object.prototype.hasOwnProperty.call(req.body ?? {}, "endsOn")) {
+    return res.status(400).json({ error: "Choose a new end date and time or select no end date." });
+  }
+  const endsOn = req.body.endsOn === "" || req.body.endsOn === null ? null : req.body.endsOn;
+  if (endsOn !== null && !isValidOfferDateTime(endsOn)) {
+    return res.status(400).json({ error: "End date and time is invalid." });
+  }
+  if (endsOn !== null && !offerDateIsAfterNow(endsOn)) {
+    return res.status(400).json({ error: "End date and time must be after the current time." });
+  }
+  const dateError = offerDateError(existing.starts_on, endsOn);
+  if (dateError) return res.status(400).json({ error: dateError });
+  let quantity: number | null = existing.quantity_available;
+  if (Object.prototype.hasOwnProperty.call(req.body, "quantityAvailable")) {
+    const raw = req.body.quantityAvailable;
+    quantity = raw === "" || raw === null ? null : Number(raw);
+    if (quantity !== null && (!Number.isSafeInteger(quantity) || quantity < 0 || quantity > 1000000)) {
+      return res.status(400).json({ error: "Quantity must be blank for unlimited or a whole number from 0 to 1,000,000." });
+    }
+  }
+
+  db.prepare(`
+    UPDATE reward_offers
+    SET status = 'active', ends_on = ?, quantity_available = ?, updated_at = datetime('now')
+    WHERE id = ? AND status IN ('active', 'paused', 'expired', 'ended')
+  `).run(endsOn, quantity, id);
+  logActivity(req.admin.username, "REACTIVATE_REWARD_OFFER", `Offer '${existing.title}' reactivated by ${req.admin.username}`);
+  const refreshed = {
+    status: "active" as StoredOfferStatus,
+    startsOn: existing.starts_on,
+    endsOn,
+    quantityAvailable: quantity,
+  };
+  if (getEffectiveOfferStatus(refreshed) === "active") {
+    broadcast({
+      type: "reward_announcement",
+      announcement_id: crypto.randomUUID(),
+      reward_id: id,
+      name: existing.title,
+      price_php: existing.price_php,
+      image: existing.image || null,
+    });
+  }
+  res.json({ success: true, status: getEffectiveOfferStatus(refreshed), endsOn, quantityAvailable: quantity });
+});
+
+router.patch("/api/admin/rewards/offers/:id", requireAuth, parseOfferImage, async (req: any, res) => {
   const id = Number(req.params.id);
   if (!Number.isSafeInteger(id) || id <= 0) return res.status(400).json({ error: "Invalid offer." });
   const existing = db.prepare("SELECT * FROM reward_offers WHERE id = ?").get(id) as any;
@@ -504,7 +700,8 @@ router.patch("/api/admin/rewards/offers/:id", requireAuth, (req: any, res) => {
   const title = body.title === undefined ? existing.title : String(body.title).trim();
   const description = body.description === undefined ? existing.description : body.description;
   const terms = body.terms === undefined ? existing.terms : body.terms;
-  const image = body.image === undefined ? existing.image ?? "" : body.image;
+  const legacyImage = body.image === undefined ? existing.image ?? "" : body.image;
+  const removeImage = body.removeImage === "true";
   const quantityRaw = body.quantityAvailable === undefined ? existing.quantity_available : body.quantityAvailable;
   const quantity = quantityRaw === "" || quantityRaw === null ? null : Number(quantityRaw);
   const maxPerUser = body.maxPerUser === undefined ? existing.max_per_user : Number(body.maxPerUser);
@@ -512,7 +709,19 @@ router.patch("/api/admin/rewards/offers/:id", requireAuth, (req: any, res) => {
   const price = priceRaw === "" || priceRaw === null ? NaN : Number(priceRaw);
   const startsOn = body.startsOn === undefined ? existing.starts_on : body.startsOn || null;
   const endsOn = body.endsOn === undefined ? existing.ends_on : body.endsOn || null;
-  const status = body.status === undefined ? existing.status : body.status;
+  const existingEffectiveStatus = getEffectiveOfferStatus({
+    status: existing.status as StoredOfferStatus,
+    startsOn: existing.starts_on,
+    endsOn: existing.ends_on,
+    quantityAvailable: existing.quantity_available,
+  });
+  const endsOnChanged = body.endsOn !== undefined && (body.endsOn || null) !== existing.ends_on;
+  const autoReactivateExpired = existingEffectiveStatus === "expired"
+    && endsOnChanged
+    && (!endsOn || offerDateIsAfterNow(endsOn));
+  const status = autoReactivateExpired
+    ? "active"
+    : body.status === undefined ? existing.status : body.status;
   if (!title || title.length > 100 || typeof description !== "string" || description.length > 2000 || typeof terms !== "string" || terms.length > 2000) {
     return res.status(400).json({ error: "Offer title is required (100 characters max); description and terms must be 2,000 characters or fewer." });
   }
@@ -520,16 +729,24 @@ router.patch("/api/admin/rewards/offers/:id", requireAuth, (req: any, res) => {
     return res.status(400).json({ error: "Per-user limit must be a positive whole number." });
   }
   if (quantity !== null && (!Number.isSafeInteger(quantity) || quantity < 0 || quantity > 1000000)) return res.status(400).json({ error: "Invalid offer quantity." });
-  if (!Number.isFinite(price) || price < 0 || price > 1000000 || Math.abs(price * 100 - Math.round(price * 100)) > 1e-8) return res.status(400).json({ error: "Reward price must be a non-negative amount with at most two decimal places." });
-  if (typeof description !== "string" || typeof terms !== "string" || typeof image !== "string" || image.length > 2000) {
+  if (!Number.isFinite(price) || price < 0 || price > 1000000 || Math.abs(price * 100 - Math.round(price * 100)) > 1e-8) return res.status(400).json({ error: "Offer price must be a non-negative amount with at most two decimal places." });
+  if (typeof description !== "string" || typeof terms !== "string" || typeof legacyImage !== "string" || legacyImage.length > 2000) {
     return res.status(400).json({ error: "Description, terms, or image is invalid." });
   }
-  if ((startsOn !== null && !isValidIsoDate(startsOn)) || (endsOn !== null && !isValidIsoDate(endsOn)) || (startsOn && endsOn && startsOn > endsOn)) {
-    return res.status(400).json({ error: "Offer dates must be valid and the end date cannot be before the start date." });
+  const dateError = offerDateError(startsOn, endsOn);
+  if (dateError) return res.status(400).json({ error: dateError });
+  if (!["active", "paused", "ended", "expired"].includes(status) || (status === "expired" && existing.status !== "expired")) {
+    return res.status(400).json({ error: "Invalid offer status." });
   }
-  if (!["active", "paused", "ended"].includes(status)) return res.status(400).json({ error: "Invalid offer status." });
+  if ((existingEffectiveStatus === "expired" || existingEffectiveStatus === "ended") && status === "active" && !autoReactivateExpired) {
+    return res.status(400).json({ error: "Use Reactivate and choose a new end date before making this offer active." });
+  }
+  let uploadedImage: string | null = null;
+  let imagePersisted = false;
   try {
-    const activated = existing.status !== "active" && status === "active";
+    uploadedImage = await saveOfferImage(req.file);
+    const image = uploadedImage ?? (removeImage ? "" : legacyImage);
+    const activated = existing.status !== "active" && existing.status !== "expired" && status === "active";
     db.prepare(`
       UPDATE reward_offers SET title = ?, description = ?, terms = ?, image = ?, price_php = ?,
         regular_price = ?, discounted_price = ?, quantity_available = ?, max_per_user = ?,
@@ -539,8 +756,22 @@ router.patch("/api/admin/rewards/offers/:id", requireAuth, (req: any, res) => {
       WHERE id = ?
     `).run(title, description.trim(), terms.trim(), image.trim(), price, price, price,
       quantity, maxPerUser, startsOn, endsOn, status, activated ? 1 : 0, id);
+    imagePersisted = true;
+    if (image !== (existing.image ?? "")) {
+      try { await deleteOfferImage(existing.image); }
+      catch (cleanupError) {
+        console.error(`Offer #${id} was updated, but its previous image could not be removed:`, cleanupError);
+        return res.status(500).json({ error: "Offer was updated, but its previous image file could not be removed." });
+      }
+    }
     logActivity(req.admin.username, "UPDATE_REWARD_OFFER", `Updated reward offer #${id}: ${title}`);
-    if (activated) {
+    const updatedOfferStatus = getEffectiveOfferStatus({
+      status: status as StoredOfferStatus,
+      startsOn,
+      endsOn,
+      quantityAvailable: quantity,
+    });
+    if (activated && updatedOfferStatus === "active") {
       broadcast({
         type: "reward_announcement",
         announcement_id: crypto.randomUUID(),
@@ -552,15 +783,39 @@ router.patch("/api/admin/rewards/offers/:id", requireAuth, (req: any, res) => {
     }
     res.json({ success: true });
   } catch (error) {
+    if (uploadedImage && !imagePersisted) {
+      try { await deleteOfferImage(uploadedImage); }
+      catch (cleanupError) { console.error("Could not remove unreferenced offer image:", cleanupError); }
+    }
     const message = error instanceof Error ? error.message : "Could not update offer.";
+    res.status(500).json({ error: message });
+  }
+});
+
+router.delete("/api/admin/rewards/offers/:id", requireAuth, async (req: any, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isSafeInteger(id) || id <= 0) return res.status(400).json({ error: "Invalid offer." });
+  const existing = db.prepare("SELECT image, title FROM reward_offers WHERE id = ?").get(id) as { image: string | null; title: string } | undefined;
+  if (!existing) return res.status(404).json({ error: "Offer not found." });
+  try {
+    db.prepare("DELETE FROM reward_offers WHERE id = ?").run(id);
+    try { await deleteOfferImage(existing.image); }
+    catch (cleanupError) {
+      console.error(`Offer #${id} was deleted, but its image could not be removed:`, cleanupError);
+      return res.status(500).json({ error: "Offer was deleted, but its image file could not be removed." });
+    }
+    logActivity(req.admin.username, "DELETE_OFFER", `Deleted offer #${id}: ${existing.title}`);
+    res.json({ success: true });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "Could not delete offer.";
     res.status(500).json({ error: message });
   }
 });
 
 router.put("/api/admin/config/credits-per-peso", requireAuth, (req: any, res) => {
   const value = Number(req.body?.creditsPerPeso ?? req.body?.credits_per_peso);
-  if (!Number.isFinite(value) || value <= 0 || value > 1000000) {
-    return res.status(400).json({ error: "Credits per peso must be a positive number no greater than 1,000,000." });
+  if (!Number.isSafeInteger(value) || value < 1 || value > 1000000) {
+    return res.status(400).json({ error: "Credits per peso must be a whole number from 1 to 1,000,000." });
   }
   db.prepare(`
     INSERT INTO system_config (key, value) VALUES ('credits_per_peso', ?)
@@ -873,6 +1128,16 @@ router.get("/api/admin/forecast", requireAuth, (req, res) => {
 // ── Sensor Status (any authenticated admin) ────────────────────────────────
 router.get("/api/admin/sensors/status", (_req, res) => {
   res.json(getSensorStatus());
+});
+
+router.patch("/api/admin/printer-status", requireAuth, (req: any, res) => {
+  const override = req.body?.override;
+  if (!["auto", "enabled", "disabled"].includes(override)) {
+    return res.status(400).json({ error: "Printer override must be auto, enabled, or disabled." });
+  }
+  const printer = setPrinterOverride(override as PrinterOverride);
+  logActivity(req.admin.username, "UPDATE_PRINTER_OVERRIDE", `Printer override set to ${override}`);
+  res.json({ success: true, printer });
 });
 
 // ── Sensor Calibration (any authenticated admin) ───────────────────────────

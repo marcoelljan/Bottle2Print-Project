@@ -16,26 +16,28 @@ export function calculateRewardPricing(
   if (!Number.isSafeInteger(creditsApplied) || creditsApplied < 0) {
     throw new Error("Credits applied must be a non-negative whole number.");
   }
-  if (!Number.isFinite(creditsPerPeso) || creditsPerPeso <= 0) {
-    throw new Error("Credits per peso must be greater than zero.");
+  if (!Number.isSafeInteger(creditsPerPeso) || creditsPerPeso < 1) {
+    throw new Error("Credits per peso must be a whole number greater than or equal to one.");
   }
   if (!Number.isSafeInteger(availableCredits) || availableCredits < 0) {
     throw new Error("Available credits must be a non-negative whole number.");
   }
 
   const priceCents = Math.round(pricePhp * 100);
-  const maxCreditsUsable = Math.min(
-    availableCredits,
-    Math.floor((priceCents * creditsPerPeso) / 100 + Number.EPSILON),
-  );
-  if (creditsApplied > maxCreditsUsable) {
-    throw new Error(`Credits applied cannot exceed ${maxCreditsUsable}.`);
+  if (!Number.isSafeInteger(priceCents)) throw new Error("Reward price is too large.");
+  const maxCreditsForPrice = (BigInt(priceCents) * BigInt(creditsPerPeso) + 99n) / 100n;
+  const maxCreditsUsable = maxCreditsForPrice < BigInt(availableCredits)
+    ? Number(maxCreditsForPrice)
+    : availableCredits;
+  if (creditsApplied > availableCredits) {
+    throw new Error(`Credits applied cannot exceed your available balance of ${availableCredits}.`);
+  }
+  if (BigInt(creditsApplied) > maxCreditsForPrice) {
+    throw new Error(`Credits applied cannot exceed ${maxCreditsUsable} for this offer.`);
   }
 
-  const discountCents = Math.min(
-    priceCents,
-    Math.round((creditsApplied / creditsPerPeso) * 100),
-  );
+  const discountCentsBig = (BigInt(creditsApplied) * 100n) / BigInt(creditsPerPeso);
+  const discountCents = Number(discountCentsBig < BigInt(priceCents) ? discountCentsBig : BigInt(priceCents));
   return {
     pricePhp: priceCents / 100,
     creditsApplied,
