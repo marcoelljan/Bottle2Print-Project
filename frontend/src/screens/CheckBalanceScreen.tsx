@@ -903,16 +903,6 @@ const fullScreen: React.CSSProperties = {
   fontFamily: "'Inter', 'Segoe UI', sans-serif", overflow: "hidden",
   boxSizing: "border-box",
 };
-const smallButton: React.CSSProperties = {
-  border: "1px solid var(--kiosk-border-strong)",
-  background: "var(--kiosk-surface-hover)",
-  color: "var(--kiosk-text)",
-  borderRadius: 6,
-  padding: "6px 8px",
-  fontSize: 14,
-  fontWeight: 700,
-  cursor: "pointer",
-};
 const header: React.CSSProperties = {
   padding: "14px 24px", borderBottom: "1px solid var(--kiosk-surface-hover)",
   display: "flex", alignItems: "center", gap: 12, paddingLeft: 80,
