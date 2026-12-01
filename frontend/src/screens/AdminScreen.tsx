@@ -1813,6 +1813,8 @@ const adjustCredits = async (mode: "add" | "remove") => {
     );
   }
 
+  const printerStatus = sensorStatus?.printer;
+
   return (
     <div style={fullScreen} data-nokb>
       <input
@@ -3081,24 +3083,24 @@ const adjustCredits = async (mode: "add" | "remove") => {
               </div>
             </div>
 
-            {sensorStatus.printer && (
+            {printerStatus && (
               <section style={{ ...adminStatCard, display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
                 <div>
                   <div style={adminStatLabel}>PRINTER AVAILABILITY</div>
-                  <div style={{ fontSize: 14, fontWeight: 800, marginTop: 5, color: sensorStatus.printer.status === "enabled" ? "var(--kiosk-success-text)" : "var(--kiosk-danger-text)" }}>
-                    {sensorStatus.printer.status === "enabled" ? "Enabled" : "Disabled"}
+                  <div style={{ fontSize: 14, fontWeight: 800, marginTop: 5, color: printerStatus.status === "enabled" ? "var(--kiosk-success-text)" : "var(--kiosk-danger-text)" }}>
+                    {printerStatus.status === "enabled" ? "Enabled" : "Disabled"}
                   </div>
                   <div style={{ fontSize: 11, color: "var(--admin-muted)", marginTop: 4 }}>
-                    {sensorStatus.printer.override === "auto"
-                      ? `Automatic · ${sensorStatus.printer.consecutiveBadReadings}/3 bad · ${sensorStatus.printer.consecutiveGoodReadings}/3 good checks`
-                      : `Manual override: ${sensorStatus.printer.override}`}
-                    {sensorStatus.printer.reason ? ` · ${sensorStatus.printer.reason}` : ""}
+                    {printerStatus.override === "auto"
+                      ? `Automatic · ${printerStatus.consecutiveBadReadings}/3 bad · ${printerStatus.consecutiveGoodReadings}/3 good checks`
+                      : `Manual override: ${printerStatus.override}`}
+                    {printerStatus.reason ? ` · ${printerStatus.reason}` : ""}
                   </div>
                 </div>
                 <label style={{ display: "flex", alignItems: "center", gap: 8, color: "var(--admin-text)", fontSize: 12, fontWeight: 700 }}>
                   Manual override
                   <select
-                    value={sensorStatus.printer.override}
+                    value={printerStatus.override}
                     disabled={printerOverrideSaving}
                     onChange={event => {
                       const override = event.target.value;
