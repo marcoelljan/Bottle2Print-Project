@@ -9,6 +9,7 @@ interface Card {
   name: string;
   studentId: string;
   credits: number;
+  valueAtCurrentRatePhp: number;
   created_at: string;
   cardStatus: CardStatus;
   expiresAt: string | null;
@@ -21,6 +22,7 @@ interface Card {
 interface CardsData {
   cards: Card[];
   validityDays: number;
+  creditsPerPeso: number;
 }
 
 const buttonStyle: React.CSSProperties = {
@@ -247,7 +249,7 @@ export default function AdminCardsPanel({ token }: { token: string }) {
       <div style={{ overflow: "auto", minHeight: 0, border: "1px solid var(--admin-border-strong)", borderRadius: 9, flexShrink: 0 }}>
         <table style={{ width: "100%", borderCollapse: "collapse", minWidth: 1050, fontSize: 12 }}>
           <thead>
-            <tr>{["Student", "RFID", "Status", "Expires at", "Credits", "Registered", "Actions"].map(label => (
+            <tr>{["Student", "RFID", "Status", "Expires at", "Credits / value at current rate", "Registered", "Actions"].map(label => (
               <th key={label} style={{ position: "sticky", top: 0, textAlign: "left", padding: "10px 9px", background: "var(--admin-surface)", color: "var(--admin-muted)", borderBottom: "1px solid var(--admin-border-strong)", zIndex: 1 }}>{label}</th>
             ))}</tr>
           </thead>
@@ -261,7 +263,12 @@ export default function AdminCardsPanel({ token }: { token: string }) {
                   {card.flaggedReason && <div style={{ color: "var(--admin-muted)", fontSize: 10, marginTop: 3 }}>{card.flaggedReason === "auto_expired" ? "Automatic expiry" : "Admin flagged"}</div>}
                 </td>
                 <td style={{ padding: 9, color: "var(--admin-muted)" }}>{formatDate(card.expiresAt)}</td>
-                <td style={{ padding: 9, fontWeight: 800, color: card.cardStatus === "active" ? "var(--kiosk-accent-text)" : "var(--admin-muted)" }}>{card.credits}</td>
+                <td style={{ padding: 9, fontWeight: 800, color: card.cardStatus === "active" ? "var(--kiosk-accent-text)" : "var(--admin-muted)" }}>
+                  {card.credits} credits
+                  <div style={{ fontSize: 11, fontWeight: 600, color: "var(--admin-muted)", marginTop: 3 }}>
+                    ₱{card.valueAtCurrentRatePhp.toFixed(2)} · value at current rate ({data?.creditsPerPeso} credits = ₱1)
+                  </div>
+                </td>
                 <td style={{ padding: 9, color: "var(--admin-muted)" }}>{formatDate(card.created_at)}</td>
                 <td style={{ padding: 9 }}>
                   <div style={{ display: "flex", gap: 5, flexWrap: "wrap" }}>

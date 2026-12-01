@@ -22,6 +22,7 @@ interface RewardOffer {
   terms: string;
   image: string | null;
   pricePhp: number;
+  priceCredits: number;
   maxCreditsUsable: number;
   isNew: boolean;
   quantityAvailable: number | null;
@@ -39,6 +40,11 @@ interface RewardRedemption {
   status: "pending" | "approved" | "ready" | "fulfilled" | "declined";
   requestedAt: string;
   resolutionNote: string | null;
+  offerId?: number | null;
+  offerName?: string | null;
+  redemptionStatus?: "pending" | "approved" | "ready" | "fulfilled" | "declined" | null;
+  file_name?: string | null;
+  copies?: number | null;
 }
 interface RewardPreview {
   pricePhp: number;
@@ -49,9 +55,8 @@ interface RewardPreview {
 }
 interface RewardReceipt {
   rewardTitle: string;
-  pricePhp: number;
+  priceCredits: number;
   creditsApplied: number;
-  discountPhp: number;
   amountDuePhp: number;
 }
 interface UserRewards {
@@ -86,6 +91,8 @@ export default function CheckBalanceScreen({
   const [creditsToApply, setCreditsToApply] = useState<Record<number, number>>({});
   const [rewardPreviews, setRewardPreviews] = useState<Record<number, RewardPreview>>({});
   const [receipt, setReceipt] = useState<RewardReceipt | null>(null);
+  const [selectedOfferId, setSelectedOfferId] = useState<number | null>(null);
+  const [expandedRedemptions, setExpandedRedemptions] = useState<Set<number>>(() => new Set());
   const redemptionSessionIds = useRef(new Map<number, string>());
   const rewardsSectionRef = useRef<HTMLElement | null>(null);
 
@@ -247,11 +254,11 @@ export default function CheckBalanceScreen({
       setUser(current => current ? { ...current, credits: body.availableCredits } : current);
       setReceipt({
         rewardTitle: body.receipt.rewardTitle,
-        pricePhp: body.receipt.pricePhp,
+        priceCredits: offer.priceCredits,
         creditsApplied: body.receipt.creditsApplied,
-        discountPhp: body.receipt.discountPhp,
         amountDuePhp: body.receipt.amountDuePhp,
       });
+      setSelectedOfferId(null);
       const fresh = await fetch(`${API}/api/rewards?rfid=${encodeURIComponent(user.rfid)}`).then(response => response.json());
       setRewards(fresh as UserRewards);
     } catch (error) {
@@ -414,21 +421,8 @@ export default function CheckBalanceScreen({
     setTransferLoading(false);
   };
 
-  const validCreditsPerPeso = rewards !== null
-    && Number.isSafeInteger(rewards.creditsPerPeso)
-    && rewards.creditsPerPeso >= 1
-      ? rewards.creditsPerPeso
-      : null;
   const availableCredits = rewards?.availableCredits ?? user?.credits ?? 0;
-  const pesoEquivalent = validCreditsPerPeso !== null && Number.isSafeInteger(availableCredits)
-    ? (Number((BigInt(availableCredits) * 100n) / BigInt(validCreditsPerPeso)) / 100).toFixed(2)
-    : null;
-  const cheapestOfferCredits = validCreditsPerPeso !== null && rewards?.offers.length
-    ? Math.min(...rewards.offers.map(offer => {
-      const priceCents = Math.round(offer.pricePhp * 100);
-      return Number((BigInt(priceCents) * BigInt(validCreditsPerPeso) + 99n) / 100n);
-    }))
-    : null;
+  const selectedOffer = rewards?.offers.find(offer => offer.id === selectedOfferId) ?? null;
 
   return (
     <div style={fullScreen}>
@@ -463,24 +457,6 @@ export default function CheckBalanceScreen({
                 <div style={{ textAlign: "right", minWidth: 0 }}>
                   <div style={{ fontSize: 11, color: "var(--kiosk-muted-low)" }}>Available credits</div>
                   <div style={{ fontSize: 28, fontWeight: 800, color: "var(--kiosk-accent-text)", lineHeight: 1.2 }}>{availableCredits} credits</div>
-                  <div style={{ fontSize: 14, color: "var(--kiosk-muted)", marginTop: 2 }}>
-                    ≈ ₱{pesoEquivalent ?? "—"}
-                  </div>
-                  {validCreditsPerPeso !== null && (
-                    <div style={{ fontSize: 11, color: "var(--kiosk-muted-dim)", marginTop: 3 }}>
-                      {validCreditsPerPeso} credits = ₱1
-                    </div>
-                  )}
-                  {validCreditsPerPeso !== null && availableCredits < validCreditsPerPeso && (
-                    <div style={{ fontSize: 11, color: "var(--kiosk-muted-low)", marginTop: 4 }}>
-                      You need {validCreditsPerPeso - availableCredits} more credits to reach ₱1.00.
-                    </div>
-                  )}
-                  {cheapestOfferCredits !== null && availableCredits < cheapestOfferCredits && (
-                    <div style={{ fontSize: 11, color: "var(--kiosk-muted-low)", marginTop: 4 }}>
-                      Next offer available at {cheapestOfferCredits} credits.
-                    </div>
-                  )}
                 </div>
               </div>
 
@@ -516,9 +492,7 @@ export default function CheckBalanceScreen({
                   <div>
                     <div style={{ fontSize: 17, fontWeight: 800, color: "var(--kiosk-text)" }}>Available Offers</div>
                     <div style={{ fontSize: 12, color: "var(--kiosk-muted-low)", marginTop: 4 }}>
-                      Choose how many credits to apply. {validCreditsPerPeso !== null
-                        ? `${validCreditsPerPeso} credits = ₱1 discount.`
-                        : "Loading saved conversion rate."} Payment and pickup are confirmed by the organization.
+                      Tap an offer to view details and apply credits.
                     </div>
                   </div>
                   <div style={{ textAlign: "right", color: "var(--kiosk-muted-low)", fontSize: 12 }}>
@@ -533,86 +507,28 @@ export default function CheckBalanceScreen({
                     ) : null}
                   </div>
                 </div>
-                <div style={{ fontSize: 11, color: "var(--kiosk-muted-dim)", marginTop: 8, lineHeight: 1.5 }}>
-                  Redemptions are reviewed by the organization. Credits are deducted when you submit and eligible credits are returned if a request is declined.
-                  Credit expiry is not RFID card expiry.
-                  New credits expire {rewards?.creditValidityDays ?? 180} days after they are earned; your earliest current expiry is {rewards?.creditExpirationDate ?? "not available"}.
-                </div>
                 {rewardsLoading && <div style={{ color: "var(--kiosk-muted-low)", fontSize: 12, marginTop: 10 }}>Loading offers...</div>}
                 {rewardsError && <div role="alert" style={{ color: "var(--kiosk-danger-text)", fontSize: 12, marginTop: 10 }}>{rewardsError}</div>}
 
-                <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(230px, 1fr))", gap: 8, marginTop: 12 }}>
+                <div className="kiosk-offer-grid" style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: 8, marginTop: 12 }}>
                   {rewards?.offers.length ? rewards.offers.map(offer => (
-                    <article key={offer.id} style={{ border: "1px solid var(--kiosk-border)", borderRadius: 9, padding: 11 }}>
-                      <img src={getOfferImageSource(offer.image)} alt={offer.title} onError={handleOfferImageError} style={{ width: "100%", maxHeight: 140, objectFit: "cover", borderRadius: 7, marginBottom: 8 }} />
-                      <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
-                        <div style={{ fontWeight: 700, color: "var(--kiosk-text)" }}>{offer.title}</div>
-                        {offer.isNew && <span style={{ height: "fit-content", borderRadius: 10, padding: "2px 7px", background: "#f0a500", color: "#171717", fontSize: 10, fontWeight: 800 }}>NEW</span>}
-                      </div>
-                      <div style={{ fontSize: 12, color: "var(--kiosk-muted-low)", marginTop: 4 }}>{offer.description || "No description provided."}</div>
-                      <div style={{ fontSize: 12, color: "var(--kiosk-accent-text)", fontWeight: 700, marginTop: 8 }}>
-                        Price ₱{offer.pricePhp.toFixed(2)} · Your balance: {rewards?.availableCredits ?? user.credits} credits
-                      </div>
-                      <div style={{ fontSize: 11, color: "var(--kiosk-muted-dim)", marginTop: 3 }}>
-                        {offer.quantityAvailable === null ? "Availability: unlimited" : `${offer.quantityAvailable} available`}
-                        {offer.endsOn ? ` · until ${offer.endsOn}` : ""}
-                      </div>
-                      {offer.terms && <div style={{ fontSize: 11, color: "var(--kiosk-muted-low)", marginTop: 6 }}>{offer.terms}</div>}
-                      <label style={{ display: "block", color: "var(--kiosk-muted-low)", fontSize: 11, marginTop: 10 }}>
-                        Credits to apply (max {offer.maxCreditsUsable})
-                        <input
-                          type="range"
-                          min={0}
-                          max={offer.maxCreditsUsable}
-                          step={1}
-                          value={Math.min(creditsToApply[offer.id] ?? 0, offer.maxCreditsUsable)}
-                          onChange={event => setCreditsToApply(current => ({ ...current, [offer.id]: Number(event.target.value) }))}
-                          style={{ display: "block", width: "100%", marginTop: 5 }}
-                        />
-                      </label>
-                      <div style={{ display: "flex", gap: 6, alignItems: "center", marginTop: 6 }}>
-                        <input
-                          aria-label={`Credits to apply for ${offer.title}`}
-                          type="number"
-                          min={0}
-                          max={offer.maxCreditsUsable}
-                          step={1}
-                          value={Math.min(creditsToApply[offer.id] ?? 0, offer.maxCreditsUsable)}
-                          onChange={event => {
-                            const value = Number(event.target.value);
-                            setCreditsToApply(current => ({
-                              ...current,
-                              [offer.id]: Number.isSafeInteger(value) ? Math.min(offer.maxCreditsUsable, Math.max(0, value)) : 0,
-                            }));
-                          }}
-                          style={{ width: 90, padding: "6px 8px", borderRadius: 6, border: "1px solid var(--kiosk-border-strong)", background: "var(--kiosk-surface)", color: "var(--kiosk-text)" }}
-                        />
-                        <button type="button" onClick={() => setCreditsToApply(current => ({ ...current, [offer.id]: offer.maxCreditsUsable }))} style={smallButton}>Use max</button>
-                        <button type="button" onClick={() => setCreditsToApply(current => ({ ...current, [offer.id]: 0 }))} style={smallButton}>Use none</button>
-                      </div>
-                      <div style={{ marginTop: 8, padding: 8, borderRadius: 7, background: "var(--kiosk-surface-hover)", color: "var(--kiosk-muted-low)", fontSize: 11, lineHeight: 1.6 }}>
-                        <div>Price: ₱{(rewardPreviews[offer.id]?.pricePhp ?? offer.pricePhp).toFixed(2)}</div>
-                        <div>Credits applied: {creditsToApply[offer.id] ?? 0} (−₱{(rewardPreviews[offer.id]?.discountPhp ?? 0).toFixed(2)})</div>
-                        <div style={{ color: "var(--kiosk-accent-text)", fontWeight: 800 }}>
-                          Amount to pay: ₱{(rewardPreviews[offer.id]?.amountDuePhp ?? offer.pricePhp).toFixed(2)}
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        disabled={rewardsBusyId !== null || !rewardPreviews[offer.id] || rewardPreviews[offer.id].creditsApplied !== (creditsToApply[offer.id] ?? 0)}
-                        onClick={() => void submitReward(offer)}
-                        style={{
-                          width: "100%", marginTop: 9, padding: "8px 10px", borderRadius: 7,
-                          border: "1px solid var(--kiosk-border-strong)", background: "var(--kiosk-surface-hover)",
-                          color: "var(--kiosk-accent-text)", fontWeight: 700, cursor: "pointer",
-                          opacity: rewardsBusyId !== null ? 0.55 : 1,
-                        }}
-                      >
-                        {rewardsBusyId === offer.id ? "Submitting..." : rewardPreviews[offer.id]?.amountDuePhp === 0
-                          ? "Redeem with credits"
-                          : `Confirm - pay ₱${(rewardPreviews[offer.id]?.amountDuePhp ?? offer.pricePhp).toFixed(2)}`}
-                      </button>
-                    </article>
+                    <button
+                      type="button"
+                      key={offer.id}
+                      onClick={() => setSelectedOfferId(offer.id)}
+                      aria-label={`View offer ${offer.title}, price ${offer.priceCredits} credits`}
+                      style={{ minHeight: 112, display: "flex", alignItems: "center", gap: 10, textAlign: "left", border: "1px solid var(--kiosk-border)", borderRadius: 9, padding: 8, background: "var(--kiosk-surface)", color: "var(--kiosk-text)", cursor: "pointer" }}
+                    >
+                      <img src={getOfferImageSource(offer.image)} alt="" onError={handleOfferImageError} style={{ width: 78, height: 78, flexShrink: 0, objectFit: "cover", borderRadius: 7 }} />
+                      <span style={{ minWidth: 0, display: "flex", flexDirection: "column", gap: 4 }}>
+                        <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                          <strong style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{offer.title}</strong>
+                          {offer.isNew && <span style={{ borderRadius: 10, padding: "2px 6px", background: "#f0a500", color: "#171717", fontSize: 10, fontWeight: 800 }}>NEW</span>}
+                        </span>
+                        <span style={{ fontSize: 12, color: "var(--kiosk-text-secondary)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{offer.description || "Tap to view offer details."}</span>
+                        <span style={{ fontSize: 13, fontWeight: 700, color: "var(--kiosk-accent-text)" }}>Price: {offer.priceCredits} credits</span>
+                      </span>
+                    </button>
                   )) : !rewardsLoading && <div style={{ gridColumn: "1 / -1", color: "var(--kiosk-muted-low)", fontSize: 12 }}>There are no active offers right now.</div>}
                 </div>
 
@@ -620,21 +536,114 @@ export default function CheckBalanceScreen({
                   <div style={{ marginTop: 14 }}>
                     <div style={{ fontSize: 12, fontWeight: 800, color: "var(--kiosk-muted-low)", marginBottom: 6 }}>YOUR REDEMPTIONS</div>
                     <div style={{ display: "grid", gap: 6 }}>
-                      {rewards.redemptions.map(redemption => (
-                        <div key={redemption.id} style={{ borderTop: "1px solid var(--kiosk-border)", paddingTop: 7, display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                          <div>
-                            <strong style={{ fontSize: 12, color: "var(--kiosk-text)" }}>{redemption.rewardTitle}</strong>
-                            <span style={{ fontSize: 11, color: "var(--kiosk-muted-low)" }}>
-                              {" · "}{redemption.status} · ₱{redemption.pricePhp.toFixed(2)} · {redemption.creditsApplied} credits · −₱{redemption.discountPhp.toFixed(2)} · Pay ₱{redemption.amountDuePhp.toFixed(2)}
-                            </span>
-                            {redemption.resolutionNote && <div style={{ fontSize: 11, color: "var(--kiosk-muted-dim)" }}>{redemption.resolutionNote}</div>}
+                      {rewards.redemptions.map(redemption => {
+                        const expanded = expandedRedemptions.has(redemption.id);
+                        return (
+                          <div key={redemption.id} style={{ borderTop: "1px solid var(--kiosk-border)", paddingTop: 7 }}>
+                            <button
+                              type="button"
+                              aria-expanded={expanded}
+                              onClick={() => setExpandedRedemptions(current => {
+                                const next = new Set(current);
+                                if (next.has(redemption.id)) next.delete(redemption.id);
+                                else next.add(redemption.id);
+                                return next;
+                              })}
+                              style={{ width: "100%", minHeight: 48, display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, border: 0, padding: "5px 0", background: "transparent", color: "var(--kiosk-text)", textAlign: "left", cursor: "pointer" }}
+                            >
+                              <strong style={{ fontSize: 14 }}>{redemption.rewardTitle}</strong>
+                              <span style={statusChipStyle(redemption.status)}>{redemption.status}</span>
+                            </button>
+                            {expanded && (
+                              <div style={{ fontSize: 14, color: "var(--kiosk-text-secondary)", lineHeight: 1.6, paddingBottom: 8 }}>
+                                <div>Credits applied: {redemption.creditsApplied}</div>
+                                {redemption.resolutionNote && <div>{redemption.resolutionNote}</div>}
+                                <div>{new Date(redemption.requestedAt).toLocaleString()}</div>
+                              </div>
+                            )}
                           </div>
-                        </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   </div>
                 )}
               </section>
+
+              {selectedOffer && (
+                <div role="dialog" aria-modal="true" aria-labelledby="selected-offer-title" style={{ ...overlay, zIndex: 10500 }}>
+                  <div style={{ ...modal, width: "min(540px, 100%)", maxHeight: "calc(100% - 24px)", overflowY: "auto", textAlign: "left" }}>
+                    <button type="button" onClick={() => setSelectedOfferId(null)} style={{ ...smallButton, minHeight: 48, marginBottom: 12 }}>← Back to offers</button>
+                    <img src={getOfferImageSource(selectedOffer.image)} alt={selectedOffer.title} onError={handleOfferImageError} style={{ width: "100%", maxHeight: 210, objectFit: "cover", borderRadius: 9 }} />
+                    <h2 id="selected-offer-title" style={{ fontSize: 22, color: "var(--kiosk-text)", margin: "12px 0 6px" }}>{selectedOffer.title}</h2>
+                    {selectedOffer.isNew && <span style={{ display: "inline-flex", padding: "3px 8px", borderRadius: 12, background: "#f0a500", color: "#171717", fontSize: 12, fontWeight: 800 }}>NEW</span>}
+                    <div style={{ color: "var(--kiosk-text-secondary)", fontSize: 16, lineHeight: 1.5, marginTop: 8 }}>{selectedOffer.description || "No description provided."}</div>
+                    {selectedOffer.terms && <div style={{ color: "var(--kiosk-text-secondary)", fontSize: 14, fontWeight: 500, lineHeight: 1.5, marginTop: 8 }}>{selectedOffer.terms}</div>}
+                    <div style={{ color: "var(--kiosk-accent-text)", fontSize: 15, fontWeight: 700, marginTop: 12 }}>
+                      Availability: {selectedOffer.quantityAvailable === null ? "Unlimited" : `${selectedOffer.quantityAvailable} available`}
+                      {selectedOffer.endsOn ? ` · ends ${selectedOffer.endsOn}` : ""}
+                    </div>
+                    <div style={{ fontSize: 16, color: "var(--kiosk-text)", fontWeight: 700, marginTop: 10 }}>
+                      Price: {selectedOffer.priceCredits} credits
+                    </div>
+                    <label style={{ display: "block", color: "var(--kiosk-text-secondary)", fontSize: 16, fontWeight: 600, marginTop: 14 }}>
+                      Credits to apply (up to {selectedOffer.maxCreditsUsable})
+                      <input
+                        type="range"
+                        min={0}
+                        max={selectedOffer.maxCreditsUsable}
+                        step={1}
+                        value={Math.min(creditsToApply[selectedOffer.id] ?? 0, selectedOffer.maxCreditsUsable)}
+                        onChange={event => setCreditsToApply(current => ({ ...current, [selectedOffer.id]: Number(event.target.value) }))}
+                        style={{ display: "block", width: "100%", marginTop: 8, minHeight: 36 }}
+                      />
+                    </label>
+                    <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center", marginTop: 8 }}>
+                      <input
+                        aria-label={`Credits to apply for ${selectedOffer.title}`}
+                        type="number"
+                        min={0}
+                        max={selectedOffer.maxCreditsUsable}
+                        step={1}
+                        value={Math.min(creditsToApply[selectedOffer.id] ?? 0, selectedOffer.maxCreditsUsable)}
+                        onChange={event => {
+                          const raw = event.target.value;
+                          const value = Number(raw);
+                          if (raw !== "" && Number.isSafeInteger(value)) {
+                            setCreditsToApply(current => ({ ...current, [selectedOffer.id]: Math.min(selectedOffer.maxCreditsUsable, Math.max(0, value)) }));
+                          }
+                        }}
+                        style={{ width: 120, minHeight: 48, padding: "8px 10px", borderRadius: 6, border: "1px solid var(--kiosk-border-strong)", background: "var(--kiosk-surface)", color: "var(--kiosk-text)", fontSize: 16 }}
+                      />
+                      <button type="button" onClick={() => setCreditsToApply(current => ({ ...current, [selectedOffer.id]: selectedOffer.maxCreditsUsable }))} style={{ ...smallButton, minHeight: 48 }}>Use max</button>
+                      <button type="button" onClick={() => setCreditsToApply(current => ({ ...current, [selectedOffer.id]: 0 }))} style={{ ...smallButton, minHeight: 48 }}>Use none</button>
+                    </div>
+                    <div style={{ marginTop: 12, padding: 12, borderRadius: 8, background: "var(--kiosk-surface-hover)", color: "var(--kiosk-text-secondary)", fontSize: 15, fontWeight: 600, lineHeight: 1.7 }}>
+                      <div>Price: {selectedOffer.priceCredits} credits</div>
+                      <div>Credits applied: {creditsToApply[selectedOffer.id] ?? 0}</div>
+                      <div>Discount: {creditsToApply[selectedOffer.id] ?? 0} credits</div>
+                      <div style={{ color: "var(--kiosk-accent-text)", fontWeight: 800 }}>
+                        Pay at pickup: ₱{(rewardPreviews[selectedOffer.id]?.amountDuePhp ?? selectedOffer.pricePhp).toFixed(2)}
+                      </div>
+                    </div>
+                    <div style={{ fontSize: 14, color: "var(--kiosk-text-secondary)", fontWeight: 500, lineHeight: 1.5, marginTop: 12 }}>
+                      Redemptions are reviewed by the organization. Credits are deducted when you submit and eligible credits are returned if a request is declined.
+                      Payment and pickup are confirmed by the organization.
+                    </div>
+                    <div style={{ fontSize: 14, color: "var(--kiosk-text-secondary)", fontWeight: 500, lineHeight: 1.5, marginTop: 8 }}>
+                      Credit expiry is separate from RFID card expiry. New credits expire {rewards?.creditValidityDays ?? 180} days after earning; earliest current expiry: {rewards?.creditExpirationDate ?? "not available"}.
+                    </div>
+                    {rewardsError && <div role="alert" style={{ color: "var(--kiosk-danger-text)", fontSize: 14, fontWeight: 600, marginTop: 8 }}>{rewardsError}</div>}
+                    <button
+                      type="button"
+                      disabled={rewardsBusyId !== null || !rewardPreviews[selectedOffer.id] || rewardPreviews[selectedOffer.id].creditsApplied !== (creditsToApply[selectedOffer.id] ?? 0)}
+                      onClick={() => void submitReward(selectedOffer)}
+                      style={{ ...confirmBtn, width: "100%", minHeight: 52, marginTop: 12, opacity: rewardsBusyId !== null ? 0.55 : 1 }}
+                    >
+                      {rewardsBusyId === selectedOffer.id ? "Submitting..." : "Confirm offer request"}
+                    </button>
+                  </div>
+                </div>
+              )}
 
               {/* credit & impact info */}
               <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr 1fr", gap: 10 }}>
@@ -667,21 +676,38 @@ export default function CheckBalanceScreen({
                     RECENT ACTIVITY
                   </div>
                   {history.map((h, i) => (
+                    (() => {
+                      const title = h.type === "deposit"
+                        ? `Bottle deposited (${h.size ?? "—"}, ${h.weight_g ?? 0}g)`
+                        : h.type === "print"
+                          ? `Print job: ${h.file_name || "uploaded file"} (${h.copies ?? 1} ${(h.copies ?? 1) === 1 ? "copy" : "copies"})`
+                          : h.type === "transfer_out"
+                            ? "Transferred credits"
+                            : h.type === "transfer_in"
+                              ? "Received credits"
+                              : h.type === "adjust"
+                                ? "Admin adjustment"
+                                : h.type === "reward_redeem"
+                                  ? `Offer redemption: ${h.offer_name || "Offer"}`
+                                  : h.type === "reward_return"
+                                    ? `Refund: ${h.offer_name || h.size || "Offer"}`
+                                    : "Credit adjustment";
+                      const chipStatus = h.type === "reward_redeem" ? (h.redemption_status ?? "pending")
+                        : h.type === "reward_return" ? "refunded"
+                          : null;
+                      return (
                     <div key={i} style={{
                       display: "flex", justifyContent: "space-between", alignItems: "center",
                       padding: "8px 0", borderBottom: i < history.length - 1 ? "1px solid var(--kiosk-surface-hover)" : "none",
                     }}>
                       <div>
-                        <div style={{ fontSize: 13, color: "var(--kiosk-text-secondary)", display: "flex", alignItems: "center", gap: 7 }}>
-                          {h.type === "deposit" && <><RecyclingIcon size={16} color="#2ecc71" /> Bottle deposited ({h.size ?? "—"}, {h.weight_g ?? 0}g)</>}
-                          {h.type === "print" && <><PrintIcon size={16} color="#e74c3c" /> Print job voucher</>}
-                          {h.type === "transfer_out" && <>Transferred credits</>}
-                          {h.type === "transfer_in" && <>Received credits</>}
-                          {h.type === "adjust" && <>Admin adjustment</>}
-                          {h.type === "reward_request" && <>Reward request · credits reserved</>}
-                          {h.type === "reward_return" && <>Reward credits returned</>}
+                        <div style={{ fontSize: 14, fontWeight: 600, color: "var(--kiosk-text-secondary)", display: "flex", alignItems: "center", gap: 7 }}>
+                          {h.type === "deposit" && <RecyclingIcon size={16} color="#2ecc71" />}
+                          {h.type === "print" && <PrintIcon size={16} color="#e74c3c" />}
+                          {title}
+                          {chipStatus && <span style={statusChipStyle(chipStatus)}>{chipStatus}</span>}
                         </div>
-                        <div style={{ fontSize: 11, color: "var(--kiosk-muted-dim)", marginTop: 2 }}>{new Date(h.created_at).toLocaleString()}</div>
+                        <div style={{ fontSize: 14, fontWeight: 500, color: "var(--kiosk-text-secondary)", marginTop: 2 }}>{new Date(h.created_at).toLocaleString()}</div>
                       </div>
                       <div style={{
                         fontWeight: 700, fontSize: 14,
@@ -690,6 +716,8 @@ export default function CheckBalanceScreen({
                         {signedCredits(h) > 0 ? `+${signedCredits(h)}` : signedCredits(h) < 0 ? `-${Math.abs(signedCredits(h))}` : `0`}
                       </div>
                     </div>
+                      );
+                    })()
                   ))}
                 </div>
               )}
@@ -884,10 +912,10 @@ export default function CheckBalanceScreen({
             <div style={{ fontSize: 24, marginBottom: 8 }}>Redemption submitted</div>
             <h2 id="reward-receipt-title" style={{ margin: "0 0 16px", color: "var(--kiosk-text)" }}>{receipt.rewardTitle}</h2>
             <div style={{ display: "grid", gap: 8, textAlign: "left", color: "var(--kiosk-muted)" }}>
-              <div>Price <strong style={{ float: "right", color: "var(--kiosk-text)" }}>₱{receipt.pricePhp.toFixed(2)}</strong></div>
+              <div>Price <strong style={{ float: "right", color: "var(--kiosk-text)" }}>{receipt.priceCredits} credits</strong></div>
               <div>Credits applied <strong style={{ float: "right", color: "var(--kiosk-text)" }}>{receipt.creditsApplied}</strong></div>
-              <div>Discount <strong style={{ float: "right", color: "var(--kiosk-success-text)" }}>−₱{receipt.discountPhp.toFixed(2)}</strong></div>
-              <div>Amount to pay <strong style={{ float: "right", color: "var(--kiosk-accent-text)" }}>₱{receipt.amountDuePhp.toFixed(2)}</strong></div>
+              <div>Discount <strong style={{ float: "right", color: "var(--kiosk-success-text)" }}>{receipt.creditsApplied} credits</strong></div>
+              <div>Pay at pickup <strong style={{ float: "right", color: "var(--kiosk-accent-text)" }}>₱{receipt.amountDuePhp.toFixed(2)}</strong></div>
             </div>
             <p style={{ color: "var(--kiosk-muted-low)", fontSize: 12, lineHeight: 1.5 }}>
               The organization will review your request and confirm payment and pickup. Returning home in 10 seconds.
@@ -905,6 +933,26 @@ const signedCredits = (h: any) =>
   : h.type === "deposit" || h.type === "transfer_in" || h.type === "adjust" || h.type === "reward_return" ? h.credits
   : h.credits < 0 ? h.credits : 0;
 
+function statusChipStyle(status: string): React.CSSProperties {
+  const color = status === "approved" || status === "ready" || status === "fulfilled"
+    ? "var(--kiosk-success-text)"
+    : status === "declined" || status === "refunded"
+      ? "var(--kiosk-danger-text)"
+      : "var(--kiosk-accent-text)";
+  return {
+    display: "inline-flex",
+    alignItems: "center",
+    minHeight: 24,
+    padding: "2px 8px",
+    borderRadius: 12,
+    border: `1px solid ${color}`,
+    color,
+    fontSize: 12,
+    fontWeight: 700,
+    textTransform: "capitalize",
+  };
+}
+
 const fullScreen: React.CSSProperties = {
   width: "100%", height: "100%", flex: 1, background: "var(--kiosk-bg)",
   display: "flex", flexDirection: "column", position: "relative",
@@ -917,7 +965,7 @@ const smallButton: React.CSSProperties = {
   color: "var(--kiosk-text)",
   borderRadius: 6,
   padding: "6px 8px",
-  fontSize: 11,
+  fontSize: 14,
   fontWeight: 700,
   cursor: "pointer",
 };
@@ -926,8 +974,8 @@ const header: React.CSSProperties = {
   display: "flex", alignItems: "center", gap: 12, paddingLeft: 80,
   flexShrink: 0,
 };
-const headerTitle: React.CSSProperties = { fontWeight: 700, fontSize: 15, color: "var(--kiosk-text)" };
-const headerSub: React.CSSProperties = { fontSize: 11, color: "var(--kiosk-muted-dim)" };
+const headerTitle: React.CSSProperties = { fontWeight: 700, fontSize: 20, color: "var(--kiosk-text)" };
+const headerSub: React.CSSProperties = { fontSize: 14, fontWeight: 500, color: "var(--kiosk-muted)" };
 const body: React.CSSProperties = {
   flex: 1, minHeight: 0, display: "flex", alignItems: "flex-start", justifyContent: "center", padding: 16,
   overflowY: "auto",

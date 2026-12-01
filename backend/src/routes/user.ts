@@ -161,6 +161,7 @@ router.get("/api/rewards", (req, res) => {
       ...offer,
       price_php: offer.pricePhp,
       listed_at: offer.listedAt,
+      priceCredits: calculateRewardPricing(offer.pricePhp, 0, creditsPerPeso, Number.MAX_SAFE_INTEGER).maxCreditsUsable,
       maxCreditsUsable: calculateRewardPricing(offer.pricePhp, 0, creditsPerPeso, user.credits).maxCreditsUsable,
       isNew: offer.isNew === 1,
     })),
@@ -260,8 +261,8 @@ router.post("/api/rewards/:id/redeem", (req, res) => {
       `).run(sessionId, id, rfid, rfid, offer.title, pricing.pricePhp, creditsApplied,
         pricing.discountPhp, pricing.amountDuePhp, creditsPerPeso);
       const redemptionId = Number(inserted.lastInsertRowid);
-      db.prepare("INSERT INTO transactions (rfid, type, size, credits) VALUES (?, 'reward_redeem', ?, ?)")
-        .run(rfid, `Reward redemption #${redemptionId}: ${offer.title}`, -creditsApplied);
+      db.prepare("INSERT INTO transactions (rfid, type, size, offer_id, offer_name, credits) VALUES (?, 'reward_redeem', ?, ?, ?, ?)")
+        .run(rfid, `Reward redemption #${redemptionId}: ${offer.title}`, id, offer.title, -creditsApplied);
       const row = db.prepare("SELECT * FROM reward_redemptions WHERE id = ?").get(redemptionId) as any;
       return { row, idempotent: false };
     })();
@@ -312,9 +313,9 @@ router.post("/api/user/:rfid/rewards/requests/:requestId/cancel", (req, res) => 
   try {
     const result = db.transaction(() => {
       const request = db.prepare(`
-        SELECT id, offer_id, credit_cost, status FROM reward_requests
+        SELECT id, offer_id, offer_title, credit_cost, status FROM reward_requests
         WHERE id = ? AND rfid = ?
-      `).get(requestId, rfid) as { id: number; offer_id: number | null; credit_cost: number; status: string } | undefined;
+      `).get(requestId, rfid) as { id: number; offer_id: number | null; offer_title: string; credit_cost: number; status: string } | undefined;
       if (!request) throw new Error("Reward request not found.");
       if (request.status !== "pending" && request.status !== "approved") throw new Error("This request can no longer be cancelled.");
       const restoration = restoreRfidCredits(db, rfid, "reward_request", String(requestId));
@@ -327,8 +328,8 @@ router.post("/api/user/:rfid/rewards/requests/:requestId/cancel", (req, res) => 
           .run(request.offer_id);
       }
       if (restoration.returned > 0) {
-        db.prepare("INSERT INTO transactions (rfid, type, size, credits) VALUES (?, 'reward_return', ?, ?)")
-          .run(rfid, `Reward request cancelled (#${requestId})`, restoration.returned);
+        db.prepare("INSERT INTO transactions (rfid, type, size, offer_id, offer_name, credits) VALUES (?, 'reward_return', ?, ?, ?, ?)")
+          .run(rfid, `Reward request cancelled (#${requestId})`, request.offer_id, request.offer_title, restoration.returned);
       }
       if (restoration.expired > 0) {
         db.prepare("INSERT INTO transactions (rfid, type, size, credits) VALUES (?, 'adjust', ?, ?)")
@@ -366,7 +367,21 @@ router.get("/api/user/:rfid/transactions", (req, res) => {
   const activeUser = db.prepare("SELECT 1 FROM users WHERE rfid = ?").get(req.params.rfid);
   if (!activeUser) return res.status(404).json({ error: "Not found" });
   const rows = db.prepare(
-    "SELECT * FROM transactions WHERE rfid = ? AND type != 'reject' ORDER BY created_at DESC"
+    `SELECT t.*,
+            COALESCE(t.offer_name, redemption.reward_title, request.offer_title) AS offer_name,
+            COALESCE(t.offer_id, redemption.reward_id, request.offer_id) AS offer_id,
+            redemption.status AS redemption_status,
+            redemption.id AS redemption_id,
+            COALESCE(t.file_name, '') AS file_name,
+            COALESCE(t.copies, 1) AS copies
+     FROM transactions t
+     LEFT JOIN reward_redemptions redemption
+       ON (t.type = 'reward_redeem' AND t.size = 'Reward redemption #' || redemption.id || ': ' || redemption.reward_title)
+       OR (t.type = 'reward_return' AND t.size = 'Reward redemption declined (#' || redemption.id || ')')
+     LEFT JOIN reward_requests request
+       ON t.type = 'reward_return' AND request.id = CAST(substr(t.size, instr(t.size, '#') + 1) AS INTEGER)
+     WHERE t.rfid = ? AND t.type != 'reject'
+     ORDER BY t.created_at DESC`
   ).all(req.params.rfid);
   res.json(rows);
 });

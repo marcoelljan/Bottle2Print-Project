@@ -19,6 +19,7 @@ import {
 import { API } from "../config";
 import AdminRewardsPanel from "./AdminRewardsPanel";
 import AdminCardsPanel from "./AdminCardsPanel";
+import AdminPrinterInkPanel from "../components/AdminPrinterInkPanel";
 
 interface Props {
   theme: "dark" | "light";
@@ -398,6 +399,9 @@ interface Transaction {
   user_name?: string;
   type: string; 
   size?: string;
+  file_name?: string;
+  pages?: number;
+  copies?: number;
   height_mm?: number; 
   weight_g?: number; 
   credits: number; 
@@ -416,7 +420,7 @@ interface Feedback {
 interface AdminAccount {
   id: number; username: string; email: string; role: Role; created_at: string;
 }
-interface PrintPricing { bwCreditsPerPage: number; colorCreditsPerPage: number; }
+interface PrintPricing { bwCreditsPerPage: number; colorCreditsPerPage: number; maxCopiesPerJob: number; }
 
 interface SensorStatus {
   overall: "online" | "unresponsive" | "offline";
@@ -427,6 +431,15 @@ interface SensorStatus {
     reason: string | null;
     consecutiveBadReadings: number;
     consecutiveGoodReadings: number;
+    diagnostics?: {
+      queueName: string;
+      printerStatusOutput: string;
+      acceptingOutput: string;
+      detailsOutput: string;
+      conclusion: "ready" | "fault" | "unknown";
+      checkedAt: string | null;
+      error: string | null;
+    };
   };
   serial: {
     status: "connected" | "disconnected" | "error";
@@ -479,7 +492,7 @@ const SENSOR_HINTS: Record<string, string> = {
   servo: "Gate moved but no bottle was seen. Check the servo signal wire (pin 8) and its power first, then the photoelectric sensor (pin 6) and any jam in the chute.",
   photoelectric: "No bottle was seen after the gate moved. Check the photoelectric sensor (pin 6), the servo gate, and any jam in the chute.",
   ultrasonic: "Check the HC-SR04 TRIG (pin 7) and ECHO (A0) wires. A nearly full bin can also block the echo.",
-  printer: "Check that the printer is powered on and the USB cable is connected, then check paper, ink and for a jam. Running lpstat -l -p on the Pi shows what the print service reports.",
+  printer: "Check power, USB, paper and jams. The raw lpstat -p/-a/-l output and the backend's conclusion are available in the printer status details.",
 };
 
 const LOG_GROUPS: Record<string, { label: string; actions: string[] }> = {
@@ -557,6 +570,7 @@ export default function AdminScreen({ theme, onToggleTheme }: Props) {
     totalPlasticKg: "0.00",
     totalCo2G: 0,
     totalPrints: 0,
+    totalPagesPrinted: 0,
     totalUsers: 0,
   });
   const [analyticsRange, setAnalyticsRange] = useState<AnalyticsRange>(30);
@@ -1949,7 +1963,7 @@ const adjustCredits = async (mode: "add" | "remove") => {
 
       <div style={body}>
         {/* Overall System Impact Dashboard */}
-        {tab !== "analytics" && <div style={{ display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: 12, marginBottom: 16, flexShrink: 0 }}>
+        {tab !== "analytics" && <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(160px, 1fr))", gap: 12, marginBottom: 16, flexShrink: 0 }}>
           <div style={adminStatCard}>
             <div style={adminStatLabel}>Total Bottles Deposited</div>
             <div style={adminStatVal}>{stats.totalBottles}</div>
@@ -1965,6 +1979,10 @@ const adjustCredits = async (mode: "add" | "remove") => {
           <div style={adminStatCard}>
             <div style={adminStatLabel}>Print Jobs Submitted</div>
             <div style={adminStatVal}>{stats.totalPrints}</div>
+          </div>
+          <div style={adminStatCard}>
+            <div style={adminStatLabel}>Total Pages Printed</div>
+            <div style={adminStatVal}>{stats.totalPagesPrinted}</div>
           </div>
         </div>}
 
@@ -2827,6 +2845,14 @@ const adjustCredits = async (mode: "add" | "remove") => {
       );
     }
     if (t.type === "deposit") return <div><div>{t.size ?? "—"}</div>{sub}</div>;
+    if (t.type === "print") {
+      return <div>
+        <div>{t.file_name || t.size || "Print job"}</div>
+        <div style={{ fontSize: 11, color: "var(--admin-muted)", marginTop: 2 }}>
+          {t.pages ?? "—"} pages × {t.copies ?? 1} {(t.copies ?? 1) === 1 ? "copy" : "copies"} · {t.credits} credits
+        </div>
+      </div>;
+    }
     return t.size ?? "—";
   })()}
 </td>
@@ -3096,6 +3122,21 @@ const adjustCredits = async (mode: "add" | "remove") => {
                       : `Manual override: ${printerStatus.override}`}
                     {printerStatus.reason ? ` · ${printerStatus.reason}` : ""}
                   </div>
+                  {printerStatus.diagnostics && (
+                    <details style={{ marginTop: 8, fontSize: 11, color: "var(--admin-muted)" }}>
+                      <summary>Raw CUPS check · {printerStatus.diagnostics.queueName} · conclusion: {printerStatus.diagnostics.conclusion}</summary>
+                      <pre style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere", padding: 8, borderRadius: 6, background: "var(--admin-input)", color: "var(--admin-text)" }}>
+{[
+  `lpstat -p ${printerStatus.diagnostics.queueName}`,
+  printerStatus.diagnostics.printerStatusOutput || printerStatus.diagnostics.error || "(no output)",
+  `lpstat -a ${printerStatus.diagnostics.queueName}`,
+  printerStatus.diagnostics.acceptingOutput || "(no output)",
+  `lpstat -l -p ${printerStatus.diagnostics.queueName}`,
+  printerStatus.diagnostics.detailsOutput || "(no output)",
+].join("\n")}
+                      </pre>
+                    </details>
+                  )}
                 </div>
                 <label style={{ display: "flex", alignItems: "center", gap: 8, color: "var(--admin-text)", fontSize: 12, fontWeight: 700 }}>
                   Manual override
@@ -3118,6 +3159,7 @@ const adjustCredits = async (mode: "add" | "remove") => {
                 {printerOverrideMessage && <div role="status" style={{ width: "100%", fontSize: 12, color: printerOverrideMessage.includes("Could not") ? "var(--kiosk-danger-text)" : "var(--admin-muted)" }}>{printerOverrideMessage}</div>}
               </section>
             )}
+            <AdminPrinterInkPanel token={token ?? ""} isSuperAdmin={isSuperAdmin} />
 
             {/* Calibration */}
             {calForm && (
@@ -3311,6 +3353,15 @@ const adjustCredits = async (mode: "add" | "remove") => {
                               type="number" min="1" max="1000000" step="1"
                               value={printPricingForm.colorCreditsPerPage}
                               onChange={e => setPrintPricingForm({ ...printPricingForm, colorCreditsPerPage: +e.target.value })}
+                              style={inputStyle}
+                              disabled={!isSuperAdmin}
+                            />
+                          </label>
+                          <label style={calLabel}>Max copies per job
+                            <input
+                              type="number" min="1" max="100" step="1"
+                              value={printPricingForm.maxCopiesPerJob}
+                              onChange={e => setPrintPricingForm({ ...printPricingForm, maxCopiesPerJob: Number(e.target.value) })}
                               style={inputStyle}
                               disabled={!isSuperAdmin}
                             />

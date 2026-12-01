@@ -3,11 +3,26 @@ import { db } from "./db";
 export interface PrintPricing {
   bwCreditsPerPage: number;
   colorCreditsPerPage: number;
+  maxCopiesPerJob: number;
 }
 
 export type PrintColorMode = "bw" | "color";
 
 const MAX_CREDITS_PER_PAGE = 1_000_000;
+const DEFAULT_MAX_COPIES_PER_JOB = 10;
+
+export function getMaxCopiesPerJob(): number {
+  const row = db.prepare("SELECT value FROM system_config WHERE key = 'max_copies_per_job'").get() as { value: string } | undefined;
+  const value = Number(row?.value ?? DEFAULT_MAX_COPIES_PER_JOB);
+  if (!Number.isSafeInteger(value) || value < 1 || value > 100) {
+    throw new Error("The maximum copies-per-job setting is missing or invalid.");
+  }
+  return value;
+}
+
+export function isValidMaxCopies(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 1 && value <= 100;
+}
 
 db.exec(`
   CREATE TABLE IF NOT EXISTS print_pricing (
@@ -32,10 +47,10 @@ export function getPrintPricing(): PrintPricing {
            color_credits_per_page AS colorCreditsPerPage
     FROM print_pricing
     WHERE id = 1
-  `).get() as PrintPricing | undefined;
+  `).get() as Omit<PrintPricing, "maxCopiesPerJob"> | undefined;
 
   if (!row) throw new Error("Print pricing is not configured.");
-  return row;
+  return { ...row, maxCopiesPerJob: getMaxCopiesPerJob() };
 }
 
 export function calculatePrintCredits(
@@ -54,12 +69,16 @@ export function calculatePrintCredits(
   return total;
 }
 
-export function savePrintPricing(pricing: PrintPricing): PrintPricing {
+export function savePrintPricing(pricing: Omit<PrintPricing, "maxCopiesPerJob">, maxCopiesPerJob = getMaxCopiesPerJob()): PrintPricing {
   db.prepare(`
     UPDATE print_pricing
     SET bw_credits_per_page = ?, color_credits_per_page = ?
     WHERE id = 1
   `).run(pricing.bwCreditsPerPage, pricing.colorCreditsPerPage);
+  db.prepare(`
+    INSERT INTO system_config (key, value) VALUES ('max_copies_per_job', ?)
+    ON CONFLICT(key) DO UPDATE SET value = excluded.value
+  `).run(String(maxCopiesPerJob));
 
   return getPrintPricing();
 }

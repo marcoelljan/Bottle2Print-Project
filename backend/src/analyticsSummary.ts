@@ -116,14 +116,14 @@ function getPrintAggregate(db: Database.Database, startDate: string, endDate: st
       COALESCE(SUM(CASE WHEN status = 'refunded' THEN 1 ELSE 0 END), 0) AS prints_refunded,
       COALESCE(SUM(CASE WHEN status = 'completed' THEN credits_charged ELSE 0 END), 0) AS credits_spent,
       COALESCE(SUM(CASE WHEN status = 'completed'
-        THEN pages * coverage_factor * CASE WHEN color_mode = 'color' THEN ? ELSE ? END
+        THEN pages * copies * coverage_factor * CASE WHEN color_mode = 'color' THEN ? ELSE ? END
         ELSE 0 END), 0) AS ink_cost,
-      COALESCE(SUM(CASE WHEN status = 'completed' AND color_mode = 'bw' THEN pages ELSE 0 END), 0) AS pages_bw,
-      COALESCE(SUM(CASE WHEN status = 'completed' AND color_mode = 'color' THEN pages ELSE 0 END), 0) AS pages_color
+      COALESCE(SUM(CASE WHEN status = 'completed' AND color_mode = 'bw' THEN pages * copies ELSE 0 END), 0) AS pages_bw,
+      COALESCE(SUM(CASE WHEN status = 'completed' AND color_mode = 'color' THEN pages * copies ELSE 0 END), 0) AS pages_color
     FROM (
-      SELECT status, credits_charged, pages, color_mode, coverage_factor, created_at FROM print_logs
+      SELECT status, credits_charged, pages, copies, color_mode, coverage_factor, created_at FROM print_logs
       UNION ALL
-      SELECT status, credits_charged, pages, color_mode, coverage_factor, created_at FROM guest_print_logs
+      SELECT status, credits_charged, pages, copies, color_mode, coverage_factor, created_at FROM guest_print_logs
     ) jobs
     WHERE created_at >= datetime(?, '-8 hours')
       AND created_at < datetime(?, '+1 day', '-8 hours')
@@ -159,14 +159,14 @@ function getBucketRows(
         SUM(CASE WHEN status = 'refunded' THEN 1 ELSE 0 END) AS prints_refunded,
         SUM(CASE WHEN status = 'completed' THEN credits_charged ELSE 0 END) AS credits_spent,
         SUM(CASE WHEN status = 'completed'
-          THEN pages * coverage_factor * CASE WHEN color_mode = 'color' THEN ? ELSE ? END
+          THEN pages * copies * coverage_factor * CASE WHEN color_mode = 'color' THEN ? ELSE ? END
           ELSE 0 END) AS ink_cost,
-        SUM(CASE WHEN status = 'completed' AND color_mode = 'bw' THEN pages ELSE 0 END) AS pages_bw,
-        SUM(CASE WHEN status = 'completed' AND color_mode = 'color' THEN pages ELSE 0 END) AS pages_color
+        SUM(CASE WHEN status = 'completed' AND color_mode = 'bw' THEN pages * copies ELSE 0 END) AS pages_bw,
+        SUM(CASE WHEN status = 'completed' AND color_mode = 'color' THEN pages * copies ELSE 0 END) AS pages_color
       FROM (
-        SELECT status, credits_charged, pages, color_mode, coverage_factor, created_at FROM print_logs
+        SELECT status, credits_charged, pages, copies, color_mode, coverage_factor, created_at FROM print_logs
         UNION ALL
-        SELECT status, credits_charged, pages, color_mode, coverage_factor, created_at FROM guest_print_logs
+        SELECT status, credits_charged, pages, copies, color_mode, coverage_factor, created_at FROM guest_print_logs
       ) all_jobs
       WHERE created_at >= datetime(?, '-8 hours')
         AND created_at < datetime(?, '+1 day', '-8 hours')

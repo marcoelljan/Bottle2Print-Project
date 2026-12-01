@@ -17,7 +17,8 @@ import { getSensorStatus, setPrinterOverride, type PrinterOverride } from "../se
 import { getCalibration, updateCalibration, invalidateCalibrationCache } from "../sensorConfig";
 import { requestTofCal } from "../tofCal";
 import { clearVerified } from "../pinAuth";
-import { getPrintPricing, isValidPrintRate, savePrintPricing } from "../printPricing";
+import { getPrintPricing, isValidMaxCopies, isValidPrintRate, savePrintPricing } from "../printPricing";
+import { getInkEstimates, replaceInkCartridge, saveInkYield, type InkCartridge } from "../printerInk";
 import { anonymizeRfidHistory } from "../accountHistory";
 import { clearJam, getJam, notifyJamTofEmpty, requestJamClear } from "../jam";
 import { computeAdminAnalytics } from "../analytics";
@@ -450,6 +451,8 @@ router.get("/api/admin/stats", requireAuth, (_req, res) => {
         SUM(CASE WHEN type = 'deposit' THEN COALESCE(weight_g, 0) ELSE 0 END) as total_weight_g,
         SUM(CASE WHEN type = 'deposit' THEN COALESCE(weight_g, 0) * ${CO2E_KG_PER_KG_PET} ELSE 0 END) as total_co2_g,
         SUM(CASE WHEN type = 'print' THEN 1 ELSE 0 END) as total_prints,
+        (SELECT COALESCE(SUM(pages * copies), 0) FROM print_logs WHERE status = 'completed')
+          + (SELECT COALESCE(SUM(pages * copies), 0) FROM guest_print_logs WHERE status = 'completed') AS total_pages_printed,
         COUNT(DISTINCT CASE WHEN type != 'reject' AND rfid != 'GUEST' THEN rfid END) as total_users
       FROM transactions
     `).get() as any;
@@ -459,6 +462,7 @@ router.get("/api/admin/stats", requireAuth, (_req, res) => {
       totalPlasticKg: ((totals.total_weight_g || 0) / 1000).toFixed(2),
       totalCo2G: Math.round((totals.total_co2_g || 0) * 10) / 10,
       totalPrints: totals.total_prints || 0,
+      totalPagesPrinted: totals.total_pages_printed || 0,
       totalUsers: totals.total_users || 0,
     });
   } catch (err: any) {
@@ -534,13 +538,27 @@ router.get("/api/admin/rewards", requireAuth, (_req, res) => {
       ORDER BY CASE r.status WHEN 'pending' THEN 0 WHEN 'approved' THEN 1 WHEN 'ready' THEN 2 ELSE 3 END,
                r.requested_at ASC, r.id ASC
       LIMIT 500
-    `).all();
+    `).all() as Array<Record<string, any>>;
     const creditsPerPesoRow = db.prepare("SELECT value FROM system_config WHERE key = 'credits_per_peso'").get() as { value: string } | undefined;
     const newBadgeDaysRow = db.prepare("SELECT value FROM system_config WHERE key = 'reward_new_badge_days'").get() as { value: string } | undefined;
     const creditsPerPeso = Number(creditsPerPesoRow?.value);
     if (!Number.isSafeInteger(creditsPerPeso) || creditsPerPeso < 1 || creditsPerPeso > 1000000) {
       throw new Error("The credits-per-peso setting is missing or invalid.");
     }
+    const redemptionViews = redemptions.map(redemption => {
+      const snapshotEstimated = !Number.isSafeInteger(Number(redemption.creditsPerPesoUsed)) ||
+        Number(redemption.creditsPerPesoUsed) < 1;
+      const rate = snapshotEstimated ? creditsPerPeso : Number(redemption.creditsPerPesoUsed);
+      const priceCents = Math.round(Number(redemption.pricePhp) * 100);
+      const discountCents = Math.min(priceCents, Number((BigInt(redemption.creditsApplied) * 100n) / BigInt(rate)));
+      return {
+        ...redemption,
+        creditsPerPesoUsed: rate,
+        discountPhp: discountCents / 100,
+        amountDuePhp: (priceCents - discountCents) / 100,
+        snapshotEstimated,
+      };
+    });
     res.json({
       creditValidityDays: RFID_CREDIT_VALIDITY_DAYS,
       creditsPerPeso,
@@ -555,7 +573,7 @@ router.get("/api/admin/rewards", requireAuth, (_req, res) => {
         }),
       })),
       requests,
-      redemptions,
+      redemptions: redemptionViews,
     });
   } catch (error) {
     const message = error instanceof Error ? error.message : "Could not load rewards.";
@@ -877,8 +895,8 @@ router.post("/api/admin/rewards/redemptions/:id/status", requireAuth, (req: any,
             .run(redemption.reward_id);
         }
         if (restoration.returned > 0) {
-          db.prepare("INSERT INTO transactions (rfid, type, size, credits) VALUES (?, 'reward_return', ?, ?)")
-            .run(redemption.rfid, `Reward redemption declined (#${id})`, restoration.returned);
+          db.prepare("INSERT INTO transactions (rfid, type, size, offer_id, offer_name, credits) VALUES (?, 'reward_return', ?, ?, ?, ?)")
+            .run(redemption.rfid, `Reward redemption declined (#${id})`, redemption.reward_id, redemption.reward_title, restoration.returned);
         }
         if (restoration.expired > 0) {
           db.prepare("INSERT INTO transactions (rfid, type, size, credits) VALUES (?, 'adjust', ?, ?)")
@@ -926,8 +944,8 @@ router.post("/api/admin/rewards/requests/:id/status", requireAuth, (req: any, re
             .run(request.offer_id);
         }
         if (restoration.returned > 0) {
-          db.prepare("INSERT INTO transactions (rfid, type, size, credits) VALUES (?, 'reward_return', ?, ?)")
-            .run(request.rfid, `Reward request declined (#${id})`, restoration.returned);
+          db.prepare("INSERT INTO transactions (rfid, type, size, offer_id, offer_name, credits) VALUES (?, 'reward_return', ?, ?, ?, ?)")
+            .run(request.rfid, `Reward request declined (#${id})`, request.offer_id, request.offer_title, restoration.returned);
         }
         if (restoration.expired > 0) {
           db.prepare("INSERT INTO transactions (rfid, type, size, credits) VALUES (?, 'adjust', ?, ?)")
@@ -1151,14 +1169,43 @@ router.get("/api/admin/print-pricing", (_req, res) => {
 
 router.patch("/api/admin/print-pricing", requireSuperAdmin, (req: any, res) => {
   const { bwCreditsPerPage, colorCreditsPerPage } = req.body;
-  if (!isValidPrintRate(bwCreditsPerPage) || !isValidPrintRate(colorCreditsPerPage)) {
-    return res.status(400).json({ error: "Each print rate must be a whole number from 1 to 1,000,000 credits per page." });
+  const maxCopiesPerJob = req.body?.maxCopiesPerJob ?? getPrintPricing().maxCopiesPerJob;
+  if (!isValidPrintRate(bwCreditsPerPage) || !isValidPrintRate(colorCreditsPerPage) ||
+      !isValidMaxCopies(maxCopiesPerJob)) {
+    return res.status(400).json({ error: "Print rates must be whole numbers from 1 to 1,000,000; maximum copies must be a whole number from 1 to 100." });
   }
 
-  const pricing = savePrintPricing({ bwCreditsPerPage, colorCreditsPerPage });
+  const pricing = savePrintPricing({ bwCreditsPerPage, colorCreditsPerPage }, maxCopiesPerJob);
   logActivity(req.admin.username, "UPDATE_PRINT_PRICING",
-    `Black-and-white: ${pricing.bwCreditsPerPage} credits/page; color: ${pricing.colorCreditsPerPage} credits/page`);
+    `Black-and-white: ${pricing.bwCreditsPerPage} credits/page; color: ${pricing.colorCreditsPerPage} credits/page; maximum copies: ${pricing.maxCopiesPerJob}`);
   res.json({ success: true, pricing });
+});
+
+router.get("/api/admin/printer/ink", requireAuth, (_req, res) => {
+  res.json({ source: "estimated", cartridges: getInkEstimates() });
+});
+
+router.patch("/api/admin/printer/ink/:cartridge", requireSuperAdmin, (req: any, res) => {
+  const cartridge = req.params.cartridge;
+  if (cartridge !== "black" && cartridge !== "color") return res.status(400).json({ error: "Unknown cartridge." });
+  try {
+    const cartridges = saveInkYield(cartridge as InkCartridge, req.body?.ratedYieldPages);
+    logActivity(req.admin.username, "UPDATE_PRINTER_INK_YIELD", `${cartridge} cartridge rated yield set to ${req.body.ratedYieldPages} pages`);
+    res.json({ success: true, cartridges });
+  } catch (error) {
+    res.status(400).json({ error: error instanceof Error ? error.message : "Could not update cartridge yield." });
+  }
+});
+
+router.post("/api/admin/printer/ink/:cartridge/replace", requireAuth, (req: any, res) => {
+  const cartridge = req.params.cartridge;
+  if (cartridge !== "black" && cartridge !== "color") return res.status(400).json({ error: "Unknown cartridge." });
+  try {
+    const cartridges = replaceInkCartridge(cartridge as InkCartridge, req.admin.username);
+    res.json({ success: true, cartridges });
+  } catch (error) {
+    res.status(400).json({ error: error instanceof Error ? error.message : "Could not record cartridge replacement." });
+  }
 });
 
 router.patch("/api/admin/sensors/config", requireSuperAdmin, (req: any, res) => {
@@ -1492,7 +1539,10 @@ router.get("/api/admin/cards", requireAuth, (req, res) => {
     if (!["all", "active", "expired", "flagged"].includes(status)) {
       return res.status(400).json({ error: "Card status must be all, active, expired, or flagged." });
     }
-    const cards = db.prepare(`
+    const creditsPerPesoRow = db.prepare("SELECT value FROM system_config WHERE key = 'credits_per_peso'").get() as { value: string } | undefined;
+    const creditsPerPeso = Number(creditsPerPesoRow?.value);
+    if (!Number.isSafeInteger(creditsPerPeso) || creditsPerPeso < 1) throw new Error("Credits-per-peso setting is invalid.");
+    const cards = (db.prepare(`
       SELECT rfid, TRIM(COALESCE(firstname, '') || ' ' ||
              CASE WHEN middlename = '' THEN '' ELSE middlename || ' ' END ||
              COALESCE(surname, '')) AS name,
@@ -1504,8 +1554,11 @@ router.get("/api/admin/cards", requireAuth, (req, res) => {
       WHERE (? = 'all' OR card_status = ?)
       ORDER BY CASE card_status WHEN 'expired' THEN 0 WHEN 'flagged' THEN 1 ELSE 2 END,
                expires_at, created_at DESC
-    `).all(status, status);
-    res.json({ cards, validityDays: getCardValidityDays(db) });
+    `).all(status, status) as Array<{ credits: number; [key: string]: unknown }>).map(card => ({
+      ...card,
+      valueAtCurrentRatePhp: Number((BigInt(card.credits) * 100n) / BigInt(creditsPerPeso)) / 100,
+    }));
+    res.json({ cards, validityDays: getCardValidityDays(db), creditsPerPeso });
   } catch (error) {
     const message = error instanceof Error ? error.message : "Could not load RFID cards.";
     res.status(500).json({ error: message });

@@ -1,6 +1,7 @@
 import { db } from "./db";
 import { getCalibration } from "./sensorConfig";
-import { exec } from "child_process";
+import { execFile } from "child_process";
+import { PRINTER_NAME } from "./printerConfig";
 
 export type SensorId = "ir" | "capacitive" | "tof" | "loadcell" | "rfid" | "photoelectric" | "ultrasonic" | "servo" | "printer";
 export type SerialStatus = "connected" | "disconnected" | "error";
@@ -46,6 +47,23 @@ if (printerOverride !== "auto" && printerStatus !== printerOverride) {
 }
 let printerGoodStreak = 0;
 let printerReason: string | null = printerStatus === "disabled" ? "Printer is temporarily unavailable." : null;
+let printerDiagnostics: {
+  queueName: string;
+  printerStatusOutput: string;
+  acceptingOutput: string;
+  detailsOutput: string;
+  conclusion: "ready" | "fault" | "unknown";
+  checkedAt: string | null;
+  error: string | null;
+} = {
+  queueName: PRINTER_NAME,
+  printerStatusOutput: "",
+  acceptingOutput: "",
+  detailsOutput: "",
+  conclusion: "unknown",
+  checkedAt: null,
+  error: null,
+};
 
 try {
   db.exec(`
@@ -149,6 +167,7 @@ export function getPrinterControlStatus() {
     reason: printerReason,
     consecutiveBadReadings: faultStreak.printer,
     consecutiveGoodReadings: printerGoodStreak,
+    diagnostics: printerDiagnostics,
   };
 }
 
@@ -245,21 +264,74 @@ export function getSensorStatus() {
   };
 }
 
-function checkPrinterHardware(): Promise<{ ok: boolean; reason?: string }> {
-  return new Promise(resolve => {
-    exec("lpstat -l -p", { timeout: 5000 }, (err, stdout) => {
-      const out = String(stdout || "");
-      if (err) return resolve({ ok: false, reason: "The print service is not responding." });
-      if (!/printer /i.test(out)) return resolve({ ok: false, reason: "No printer is installed." });
-      if (/disabled|stopped|paused/i.test(out)) return resolve({ ok: false, reason: "The printer is turned off or disabled." });
-      if (/waiting for printer to become available|unable to open/i.test(out)) return resolve({ ok: false, reason: "The printer is not connected." });
-      const alerts = (out.match(/Alerts:\s*(.*)/i)?.[1] ?? "").toLowerCase();
-      if (/media-empty|media-needed|media-jam|marker-supply-empty|door-open|offline/.test(alerts)) {
-        return resolve({ ok: false, reason: "The printer reports a problem (" + alerts.trim() + ")." });
+function runLpstat(args: string[]): Promise<string> {
+  return new Promise((resolve, reject) => {
+    execFile("lpstat", args, { timeout: 5000 }, (error, stdout, stderr) => {
+      if (error) {
+        reject(new Error(String(stderr || error.message || "lpstat failed").trim()));
+        return;
       }
-      resolve({ ok: true });
+      resolve(String(stdout || ""));
     });
   });
+}
+
+async function checkPrinterHardware(): Promise<{ ok: boolean; reason?: string }> {
+  try {
+    const [printerStatusOutput, acceptingOutput, detailsOutput] = await Promise.all([
+      runLpstat(["-p", PRINTER_NAME]),
+      runLpstat(["-a", PRINTER_NAME]),
+      runLpstat(["-l", "-p", PRINTER_NAME]),
+    ]);
+    const allStatus = `${printerStatusOutput}\n${acceptingOutput}`;
+    const reasonsText = detailsOutput
+      .split(/\r?\n/)
+      .filter(line => /(?:Alerts|printer-state-reasons):/i.test(line))
+      .map(line => line.replace(/^.*?(?:Alerts|printer-state-reasons):/i, ""))
+      .join(" ");
+    const reasons = reasonsText.toLowerCase().split(/[\s,]+/).filter(Boolean);
+    const stateFault = /(?:^|[\s,.;])(?:disabled|stopped|paused)(?:$|[\s,.;])/i.test(allStatus) ||
+      /(?:^|[\s,.;])offline(?:$|[\s,.;])/i.test(allStatus);
+    const notAccepting = /not accepting requests/i.test(acceptingOutput);
+    const accepting = /accepting requests/i.test(acceptingOutput) && !notAccepting;
+    const stateReady = /\bis idle\b|\bnow printing\b/i.test(printerStatusOutput);
+    const mediaFault = reasons.some(reason =>
+      /^(?:media-empty|media-needed|media-jam)(?:-warning)?$/.test(reason) ||
+      ["marker-supply-empty", "door-open"].includes(reason),
+    ) || /paper out|out of paper|media-empty|media-needed|media-jam/i.test(detailsOutput);
+    const reason = stateFault
+      ? "The printer is stopped or offline."
+      : notAccepting
+        ? "The printer is not accepting requests."
+        : mediaFault
+          ? `The printer needs attention (${reasons.join(", ")}).`
+          : !stateReady
+            ? "The printer queue did not report idle or printing."
+            : !accepting
+              ? "The printer is not accepting requests."
+              : undefined;
+    const ok = reason === undefined;
+    printerDiagnostics = {
+      queueName: PRINTER_NAME,
+      printerStatusOutput: printerStatusOutput.trim(),
+      acceptingOutput: acceptingOutput.trim(),
+      detailsOutput: detailsOutput.trim(),
+      conclusion: ok ? "ready" : "fault",
+      checkedAt: new Date().toISOString(),
+      error: null,
+    };
+    return { ok, reason };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "lpstat failed.";
+    printerDiagnostics = {
+      ...printerDiagnostics,
+      queueName: PRINTER_NAME,
+      conclusion: "fault",
+      checkedAt: new Date().toISOString(),
+      error: message,
+    };
+    return { ok: false, reason: "The print service is not responding." };
+  }
 }
 
 export async function printerReady(): Promise<{ ok: boolean; reason?: string }> {

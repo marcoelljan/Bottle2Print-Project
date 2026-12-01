@@ -31,6 +31,11 @@ db.exec(`
     rfid          TEXT NOT NULL,
     type          TEXT NOT NULL,
     size          TEXT,
+    offer_id      INTEGER,
+    offer_name    TEXT,
+    file_name     TEXT,
+    pages         INTEGER,
+    copies        INTEGER NOT NULL DEFAULT 1,
     height_mm     REAL,
     weight_g      REAL,
     co2_saved_g   REAL DEFAULT 0,
@@ -70,6 +75,8 @@ db.exec(`
     rfid                 TEXT NOT NULL,
     status               TEXT NOT NULL,
     pages                INTEGER NOT NULL,
+    copies               INTEGER NOT NULL DEFAULT 1,
+    file_name            TEXT,
     color_mode           TEXT NOT NULL DEFAULT 'bw',
     credits_charged      INTEGER NOT NULL DEFAULT 0,
     coverage_factor      REAL NOT NULL DEFAULT 1.0,
@@ -77,6 +84,7 @@ db.exec(`
     created_at           TEXT NOT NULL DEFAULT (datetime('now')),
     completed_at         TEXT,
     refunded_at          TEXT
+    ,ink_counted_at      TEXT
   );
   CREATE TABLE IF NOT EXISTS guest_print_logs (
     id                   INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -85,6 +93,8 @@ db.exec(`
     rfid                 TEXT NOT NULL DEFAULT 'GUEST',
     status               TEXT NOT NULL,
     pages                INTEGER NOT NULL,
+    copies               INTEGER NOT NULL DEFAULT 1,
+    file_name            TEXT,
     color_mode           TEXT NOT NULL DEFAULT 'bw',
     credits_charged      INTEGER NOT NULL DEFAULT 0,
     coverage_factor      REAL NOT NULL DEFAULT 1.0,
@@ -92,6 +102,7 @@ db.exec(`
     created_at           TEXT NOT NULL DEFAULT (datetime('now')),
     completed_at         TEXT,
     refunded_at          TEXT
+    ,ink_counted_at      TEXT
   );
   INSERT OR IGNORE INTO system_config (key, value) VALUES
     ('ink_cost_bw_per_page', '0.37'),
@@ -106,9 +117,34 @@ db.exec(`
     ('card_validity_days', '180'),
     ('card_expiry_migration_version', ''),
     ('credits_per_peso', '10'),
+    ('max_copies_per_job', '10'),
     ('reward_new_badge_days', '7'),
     ('reward_pricing_migration_version', '');
 `);
+
+try { db.exec("ALTER TABLE print_logs ADD COLUMN copies INTEGER NOT NULL DEFAULT 1;"); } catch (e) {}
+try { db.exec("ALTER TABLE guest_print_logs ADD COLUMN copies INTEGER NOT NULL DEFAULT 1;"); } catch (e) {}
+try { db.exec("ALTER TABLE print_logs ADD COLUMN color_mode TEXT NOT NULL DEFAULT 'bw';"); } catch (e) {}
+try { db.exec("ALTER TABLE guest_print_logs ADD COLUMN color_mode TEXT NOT NULL DEFAULT 'bw';"); } catch (e) {}
+try { db.exec("ALTER TABLE print_logs ADD COLUMN coverage_factor REAL NOT NULL DEFAULT 1.0;"); } catch (e) {}
+try { db.exec("ALTER TABLE guest_print_logs ADD COLUMN coverage_factor REAL NOT NULL DEFAULT 1.0;"); } catch (e) {}
+try { db.exec("ALTER TABLE print_logs ADD COLUMN credits_charged INTEGER NOT NULL DEFAULT 0;"); } catch (e) {}
+try { db.exec("ALTER TABLE guest_print_logs ADD COLUMN credits_charged INTEGER NOT NULL DEFAULT 0;"); } catch (e) {}
+try { db.exec("ALTER TABLE print_logs ADD COLUMN job_id TEXT;"); } catch (e) {}
+try { db.exec("ALTER TABLE guest_print_logs ADD COLUMN job_id TEXT;"); } catch (e) {}
+try { db.exec("ALTER TABLE print_logs ADD COLUMN completed_at TEXT;"); } catch (e) {}
+try { db.exec("ALTER TABLE guest_print_logs ADD COLUMN completed_at TEXT;"); } catch (e) {}
+try { db.exec("ALTER TABLE print_logs ADD COLUMN refunded_at TEXT;"); } catch (e) {}
+try { db.exec("ALTER TABLE guest_print_logs ADD COLUMN refunded_at TEXT;"); } catch (e) {}
+try { db.exec("ALTER TABLE transactions ADD COLUMN offer_id INTEGER;"); } catch (e) {}
+try { db.exec("ALTER TABLE transactions ADD COLUMN offer_name TEXT;"); } catch (e) {}
+try { db.exec("ALTER TABLE transactions ADD COLUMN file_name TEXT;"); } catch (e) {}
+try { db.exec("ALTER TABLE transactions ADD COLUMN pages INTEGER;"); } catch (e) {}
+try { db.exec("ALTER TABLE transactions ADD COLUMN copies INTEGER NOT NULL DEFAULT 1;"); } catch (e) {}
+try { db.exec("ALTER TABLE print_logs ADD COLUMN file_name TEXT;"); } catch (e) {}
+try { db.exec("ALTER TABLE guest_print_logs ADD COLUMN file_name TEXT;"); } catch (e) {}
+try { db.exec("ALTER TABLE print_logs ADD COLUMN ink_counted_at TEXT;"); } catch (e) {}
+try { db.exec("ALTER TABLE guest_print_logs ADD COLUMN ink_counted_at TEXT;"); } catch (e) {}
 
 // Safe migrations for pre-existing databases to support 3 name columns
 try {

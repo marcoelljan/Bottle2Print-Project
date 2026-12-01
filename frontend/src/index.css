@@ -28,6 +28,23 @@
   @media (max-width: 1024px) {
     font-size: 16px;
   }
+
+  .kiosk-offer-grid > button {
+    min-width: 0;
+    min-height: 48px;
+  }
+
+  @media (max-width: 560px) {
+    .kiosk-offer-grid > button {
+      gap: 7px !important;
+      padding: 6px !important;
+    }
+
+    .kiosk-offer-grid > button img {
+      width: 58px !important;
+      height: 58px !important;
+    }
+  }
 }
 
 @media (prefers-color-scheme: dark) {
@@ -65,19 +82,22 @@
 }
 
 #kiosk-app {
+  --text-primary: #ffffff;
+  --text-secondary: #d3d8df;
+  --card-bg: #20252b;
   --kiosk-bg: #1a1a1a;
-  --kiosk-surface: #242424;
+  --kiosk-surface: var(--card-bg);
   --kiosk-input: #1e1e1e;
   --kiosk-surface-hover: #2a2a2a;
   --kiosk-border: #333;
   --kiosk-border-strong: #3a3a3a;
-  --kiosk-text: #fff;
-  --kiosk-text-secondary: #ccc;
-  --kiosk-muted: #aaa;
-  --kiosk-muted-secondary: #888;
-  --kiosk-muted-low: #666;
-  --kiosk-muted-dim: #555;
-  --kiosk-muted-faint: #444;
+  --kiosk-text: var(--text-primary);
+  --kiosk-text-secondary: var(--text-secondary);
+  --kiosk-muted: #d3d8df;
+  --kiosk-muted-secondary: #c4cbd3;
+  --kiosk-muted-low: #bac2cb;
+  --kiosk-muted-dim: #b0bac4;
+  --kiosk-muted-faint: #a7b2bd;
   --kiosk-deep: #111;
   --kiosk-accent-text: #f0a500;
   --kiosk-success-text: #2ecc71;
@@ -105,8 +125,11 @@
 }
 
 #kiosk-app[data-kiosk-theme="light"] {
+  --text-primary: #17212b;
+  --text-secondary: #344252;
+  --card-bg: #ffffff;
   --kiosk-bg: #f3f5f7;
-  --kiosk-surface: #fff;
+  --kiosk-surface: var(--card-bg);
   --kiosk-input: #fff;
   --kiosk-surface-hover: #edf1f4;
   --kiosk-border: #d3dae1;

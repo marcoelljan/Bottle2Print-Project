@@ -1,7 +1,7 @@
 import { Router } from "express";
 import fs from "fs";
 import path from "path";
-import { exec } from "child_process";
+import { exec, execFile } from "child_process";
 import { PDFParse } from "pdf-parse";
 import QRCode from "qrcode";
 import { db } from "../db";
@@ -14,7 +14,9 @@ import { isDisabled, disabledMessage } from "../kioskControls";
 import { sendMail } from "../alerts";
 import { printerReady } from "../sensorHealth";
 import { PDFDocument } from "pdf-lib";
-import { calculatePrintCredits, getPrintPricing } from "../printPricing";
+import { calculatePrintCredits, getMaxCopiesPerJob, getPrintPricing } from "../printPricing";
+import { recordSuccessfulPrintUsage } from "../printerInk";
+import { PRINTER_NAME } from "../printerConfig";
 import { getJam } from "../jam";
 import { isRfidCardUsable } from "../cardExpiry";
 import {
@@ -27,9 +29,9 @@ import {
 const router = Router();
 const PI_IP = process.env.PI_IP || "localhost";
 
-const VALID_PAPER_SIZES = ["A4", "Letter", "Long"] as const;
+const VALID_PAPER_SIZES = ["A4", "Letter", "4x6", "3.5x5", "Postcard", "Long"] as const;
 type PaperSize = typeof VALID_PAPER_SIZES[number];
-const DEFAULT_PAPER_SIZE: PaperSize = "Letter";
+const DEFAULT_PAPER_SIZE: PaperSize = "A4";
 
 const VALID_LAYOUTS = ["portrait", "landscape"] as const;
 type Layout = typeof VALID_LAYOUTS[number];
@@ -50,15 +52,13 @@ function sanitizeLayout(input: unknown): Layout {
 }
 
 function getCupsMediaString(size: PaperSize): string {
-  if (size === "A4") return "A4";
-  if (size === "Letter") return "Letter";
   if (size === "Long") return "Custom.8.5x13in";
-  return "Letter";
+  return size;
 }
 
 function getCupsOrientationFlag(layout: Layout): string {
   // IPP orientation-requested: 3 = portrait, 4 = landscape
-  return layout === "landscape" ? "-o orientation-requested=4" : "-o orientation-requested=3";
+  return layout === "landscape" ? "orientation-requested=4" : "orientation-requested=3";
 }
 
 async function ensurePdf(
@@ -129,6 +129,7 @@ function logSystem(action: string, details: string) {
 
 let lastPrinterMail = 0;
 const cancelledJobs = new Set<string>();   // jobs cancelled because they never finished
+const activeCreditClaims = new Set<string>();
 const printJobs = new Map<string, {
   rfid: string;
   totalCost: number;
@@ -136,6 +137,8 @@ const printJobs = new Map<string, {
   refunded: boolean;
   logTable: "print_logs" | "guest_print_logs";
   logId: number;
+  pages: number;
+  copies: number;
 }>();
 
 function refundPrintJob(jobId: string, reason: string): number | null {
@@ -171,13 +174,13 @@ router.post("/api/print/cancel/:jobId", (req, res) => {
   const job = printJobs.get(jobId);
   if (!job || job.refunded) return res.status(409).json({ error: "Job already finished" });
 
-  exec("lpstat -o", { timeout: 5000 }, (statError, out) => {
+  execFile("lpstat", ["-W", "not-completed", "-o", PRINTER_NAME], { timeout: 5000 }, (statError, out) => {
     const queued = String(out || "").split("\n").some(line => line.startsWith(jobId + " "));
     if (statError || !queued) {
       return res.status(409).json({ error: "Job already finished" });
     }
 
-    exec("cancel " + jobId, (cancelError) => {
+    execFile("cancel", [jobId], (cancelError) => {
       if (cancelError) return res.status(500).json({ error: "Could not cancel the print." });
 
       cancelledJobs.add(jobId);
@@ -201,18 +204,45 @@ router.get("/api/print/pricing", (_req, res) => {
 function markPrintJobCompleted(jobId: string) {
   const job = printJobs.get(jobId);
   if (!job || job.refunded) return;
-  db.transaction(() => {
-    db.prepare(`UPDATE ${job.logTable} SET status = 'completed', completed_at = datetime('now') WHERE job_id = ? AND status = 'queued'`)
-      .run(jobId);
-    if (!job.isGuest) commitRfidCreditReservation(db, job.rfid, "print", String(job.logId));
-  })();
+  const completed = recordSuccessfulPrintUsage(job.logTable, job.logId);
+  if (completed && !job.isGuest) commitRfidCreditReservation(db, job.rfid, "print", String(job.logId));
+}
+
+function containsCupsJob(output: string, jobId: string): boolean {
+  return output.split(/\r?\n/).some(line => line.startsWith(`${jobId} `));
+}
+
+function getCupsJobState(jobId: string): Promise<"completed" | "canceled" | "aborted" | "unknown"> {
+  const cupsJobNumber = jobId.match(/-(\d+)$/)?.[1];
+  if (!cupsJobNumber) return Promise.resolve("unknown");
+  const jobUri = `ipp://localhost/jobs/${cupsJobNumber}`;
+  const testFile = path.join(__dirname, "..", "..", "cups", "get-job-state.test");
+  return new Promise(resolve => {
+    execFile("ipptool", ["-t", jobUri, testFile], { timeout: 10000 }, (error, stdout) => {
+      if (error) return resolve("unknown");
+      const state = String(stdout).match(/job-state\s+\(enum\)\s*=\s*(completed|canceled|aborted)\b/i)?.[1]?.toLowerCase();
+      resolve(state === "completed" || state === "canceled" || state === "aborted" ? state : "unknown");
+    });
+  });
+}
+
+function refundUnconfirmedJob(jobId: string, reason: string) {
+  const job = printJobs.get(jobId);
+  if (!job || job.refunded) return;
+  const refunded = refundPrintJob(jobId, reason);
+  if (refunded === null) return;
+  logSystem(
+    "PRINT_REFUND",
+    `${job.isGuest ? "Guest" : "RFID " + job.rfid}: job ${jobId} left the CUPS queue without confirmed completion; ${refunded} credits refunded`,
+  );
 }
 
 function watchJob(jobId: string, limitMs: number, onStuck: () => void) {
   const started = Date.now();
   let queueCheckFailureLogged = false;
+  let missingFromQueueChecks = 0;
   const timer = setInterval(() => {
-    exec("lpstat -o", { timeout: 5000 }, (statError, out) => {
+    execFile("lpstat", ["-W", "not-completed", "-o", PRINTER_NAME], { timeout: 5000 }, (statError, out) => {
       if (statError) {
         if (!queueCheckFailureLogged) {
           logSystem("PRINT_QUEUE_CHECK_FAILED", `Could not check printer queue for job ${jobId}: ${statError.message}`);
@@ -221,15 +251,35 @@ function watchJob(jobId: string, limitMs: number, onStuck: () => void) {
         return;
       }
       queueCheckFailureLogged = false;
-      const queued = String(out || "").split("\n").some(l => l.startsWith(jobId + " "));
+      const queued = containsCupsJob(String(out || ""), jobId);
       if (!queued) {
-        clearInterval(timer);
-        markPrintJobCompleted(jobId);
+        getCupsJobState(jobId).then(state => {
+          if (state === "completed") {
+            clearInterval(timer);
+            markPrintJobCompleted(jobId);
+          } else if (state === "canceled" || state === "aborted") {
+            clearInterval(timer);
+            if (state === "canceled") cancelledJobs.add(jobId);
+            refundUnconfirmedJob(jobId, `Print refunded: CUPS reported the job ${state}`);
+          } else {
+            missingFromQueueChecks++;
+            if (missingFromQueueChecks >= 3) {
+              clearInterval(timer);
+              refundUnconfirmedJob(jobId, "Print refunded: CUPS did not confirm job completion");
+            }
+          }
+        }).catch(error => {
+          if (!queueCheckFailureLogged) {
+            logSystem("PRINT_QUEUE_CHECK_FAILED", `Could not confirm completion for job ${jobId}: ${String(error)}`);
+            queueCheckFailureLogged = true;
+          }
+        });
         return;
       }
+      missingFromQueueChecks = 0;
       if (Date.now() - started > limitMs) {
         clearInterval(timer);
-        exec("cancel " + jobId, () => {
+        execFile("cancel", [jobId], () => {
           const job = printJobs.get(jobId);
           if (job && !job.refunded) onStuck();
         });
@@ -241,16 +291,41 @@ function watchJob(jobId: string, limitMs: number, onStuck: () => void) {
 router.get("/api/print/job/:jobId", (req, res) => {
   const jobId = req.params.jobId;
   if (!/^[A-Za-z0-9_.-]+$/.test(jobId)) return res.status(400).json({ error: "Invalid job." });
-  exec("lpstat -o", { timeout: 5000 }, (_e, out) => {
-    const queued = String(out || "").split("\n").some(l => l.startsWith(jobId + " "));
-    if (!queued) {
-      const state = cancelledJobs.has(jobId) ? "cancelled" : "done";
-      if (state === "done") {
-        markPrintJobCompleted(jobId);
-      }
-      return res.json({ state });
+  const trackedJob = printJobs.get(jobId);
+  if (trackedJob?.refunded) {
+    return res.json({ state: cancelledJobs.has(jobId) ? "cancelled" : "failed", creditsRefunded: true });
+  }
+  if (trackedJob) {
+    const log = db.prepare(`SELECT status FROM ${trackedJob.logTable} WHERE id = ?`).get(trackedJob.logId) as { status: string } | undefined;
+    if (log?.status === "completed") return res.json({ state: "done" });
+    if (log?.status === "refunded" || log?.status === "failed") {
+      return res.json({ state: cancelledJobs.has(jobId) ? "cancelled" : "failed", creditsRefunded: true });
     }
-    exec("lpstat -l -p", { timeout: 5000 }, (_e2, pout) => {
+  }
+  execFile("lpstat", ["-W", "not-completed", "-o", PRINTER_NAME], { timeout: 5000 }, (_e, out) => {
+    const queued = containsCupsJob(String(out || ""), jobId);
+    if (!queued) {
+      if (cancelledJobs.has(jobId)) return res.json({ state: "cancelled", creditsRefunded: true });
+      return getCupsJobState(jobId).then(state => {
+        if (state === "completed") {
+          markPrintJobCompleted(jobId);
+          return res.json({ state: "done" });
+        }
+        if (state === "canceled") {
+          cancelledJobs.add(jobId);
+          refundUnconfirmedJob(jobId, "Print refunded: CUPS reported the job canceled");
+          return res.json({ state: "cancelled", creditsRefunded: true });
+        }
+        if (state === "aborted") {
+          refundUnconfirmedJob(jobId, "Print refunded: CUPS reported the job aborted");
+          return res.json({ state: "failed", creditsRefunded: true });
+        }
+        return res.json({ state: "attention", reason: "Confirming the printer job status. Please wait." });
+      }).catch(() => {
+        return res.json({ state: "attention", reason: "Confirming the printer job status. Please wait." });
+      });
+    }
+    execFile("lpstat", ["-l", "-p", PRINTER_NAME], { timeout: 5000 }, (_e2, pout) => {
       const text = String(pout || "");
       const alerts = (text.match(/Alerts:\s*(.*)/i)?.[1] ?? "").toLowerCase();
       if (/media|paper|tray|door-open|jam|marker-supply-empty/.test(alerts)) {
@@ -459,7 +534,7 @@ router.post("/api/print/qr-confirm/:sessionId", async (req, res) => {
     return res.status(404).json({ error: "No uploaded file found for this session." });
   }
 
-  const { rfid, filePath, pdfPath, pageCount } = session;
+  const { rfid, filePath, pdfPath, pageCount, fileName } = session;
     if (rfid !== "GUEST" && isDisabled("rfid")) return res.status(503).json({ error: disabledMessage("rfid") });
   const totalPages = pageCount ?? 1;
   if (!mayUseCard(rfid)) {
@@ -468,7 +543,16 @@ router.post("/api/print/qr-confirm/:sessionId", async (req, res) => {
   if (!claimPrintSession(sessionId)) {
     return res.status(409).json({ error: "This print session is already being processed.", errorCode: "PRINT_IN_PROGRESS" });
   }
-  const releasePrintClaim = () => releasePrintSession(sessionId);
+  const creditClaimKey = rfid === "GUEST" ? "GUEST" : `RFID:${rfid}`;
+  if (activeCreditClaims.has(creditClaimKey)) {
+    releasePrintSession(sessionId);
+    return res.status(409).json({ error: "Another print for this account is already being submitted.", errorCode: "PRINT_IN_PROGRESS" });
+  }
+  activeCreditClaims.add(creditClaimKey);
+  const releasePrintClaim = () => {
+    releasePrintSession(sessionId);
+    activeCreditClaims.delete(creditClaimKey);
+  };
 
   const colorMode: "bw" | "color" = req.body.colorMode === "color" ? "color" : "bw";
   const paperSize = sanitizePaperSize(req.body.paperSize);
@@ -490,6 +574,18 @@ router.post("/api/print/qr-confirm/:sessionId", async (req, res) => {
     cupsRangeFlag = `-P ${selectedPages.join(",")}`;
   }
 
+  const copiesInput = req.body.copies === undefined ? 1 : Number(req.body.copies);
+  const maxCopiesPerJob = getMaxCopiesPerJob();
+  if (!Number.isSafeInteger(copiesInput) || copiesInput < 1 || copiesInput > maxCopiesPerJob) {
+    releasePrintClaim();
+    return res.status(400).json({
+      error: `Copies must be a whole number from 1 to ${maxCopiesPerJob}.`,
+      errorCode: "INVALID_COPIES",
+      maxCopiesPerJob,
+    });
+  }
+  const copies = copiesInput;
+
   const pricing = getPrintPricing();
   const expectedPricing = req.body.pricing;
   if (
@@ -503,7 +599,7 @@ router.post("/api/print/qr-confirm/:sessionId", async (req, res) => {
       pricing,
     });
   }
-  const totalCost = calculatePrintCredits(selectedPages.length, colorMode, pricing);
+  const totalCost = calculatePrintCredits(selectedPages.length * copies, colorMode, pricing);
 
   const isGuest = rfid === "GUEST";
   const logTable = isGuest ? "guest_print_logs" : "print_logs";
@@ -561,108 +657,117 @@ router.post("/api/print/qr-confirm/:sessionId", async (req, res) => {
   const cupsColorFlag = colorMode === "color" ? "RGB" : "Gray";
   const cupsMediaString = getCupsMediaString(paperSize);
   const cupsOrientationFlag = getCupsOrientationFlag(layout);
-  const cmd = `lp ${cupsRangeFlag} -o ColorModel=${cupsColorFlag} -o media=${cupsMediaString} ${cupsOrientationFlag} "${pdfPath}"`;
-
-  // Charge once and persist the job before handing it to CUPS.
-  let logId: number;
-  if (isGuest) {
-    if (!tryDeductGuestCredits(totalCost)) {
-      releasePrintClaim();
-      const availableCredits = getGuestCredits();
-      const jamActive = getJam().active;
-      return res.status(403).json({
-        error: `Not enough credits. You have ${availableCredits}, this job needs ${totalCost}. Need ${totalCost - availableCredits} more credits.`,
-        errorCode: jamActive ? "BIN_STUCK_AND_INSUFFICIENT" : "INSUFFICIENT_CREDITS",
-        requiredCredits: totalCost,
-        availableCredits,
-        shortfall: Math.max(0, totalCost - availableCredits),
-        jamActive,
-      });
-    }
-    try {
-      const result = db.prepare(`
-        INSERT INTO guest_print_logs (session_id, rfid, status, pages, color_mode, credits_charged)
-        VALUES (?, 'GUEST', 'processing', ?, ?, ?)
-      `).run(sessionId, selectedPages.length, colorMode, totalCost);
-      logId = Number(result.lastInsertRowid);
-    } catch (error) {
-      addGuestCredit(totalCost);
-      releasePrintClaim();
-      console.error("Could not save guest print job:", error);
-      return res.status(500).json({ error: "Could not save the print job. Credits were not charged." });
-    }
-  } else {
-    try {
-      const chargeAndLog = db.transaction(() => {
-        const charged = db.prepare("UPDATE users SET credits = credits - ? WHERE rfid = ? AND credits >= ?")
-          .run(totalCost, rfid, totalCost);
-        if (charged.changes === 0) return null;
-        const result = db.prepare(`
-          INSERT INTO print_logs (session_id, rfid, status, pages, color_mode, credits_charged)
-          VALUES (?, ?, 'processing', ?, ?, ?)
-        `).run(sessionId, rfid, selectedPages.length, colorMode, totalCost);
-        const logId = Number(result.lastInsertRowid);
-        consumeRfidCredits(db, rfid, totalCost, "print", String(logId), "reserved");
-        return logId;
-      });
-      const result = chargeAndLog();
-      if (result === null) {
-        releasePrintClaim();
-        return res.status(403).json({ error: "Not enough credits.", errorCode: "INSUFFICIENT_CREDITS" });
-      }
-      logId = result;
-    } catch (error) {
-      releasePrintClaim();
-      console.error("Could not save print job:", error);
-      return res.status(500).json({ error: "Could not save the print job. Credits were not charged." });
-    }
+  const safePdfPath = path.resolve(pdfPath);
+  if (!path.isAbsolute(safePdfPath) || !fs.existsSync(safePdfPath) || !fs.statSync(safePdfPath).isFile()) {
+    releasePrintClaim();
+    return res.status(400).json({ error: "The uploaded print file is no longer available." });
   }
+  const lpArgs = [
+    "-d", PRINTER_NAME,
+    "-n", String(copies),
+    "-o", `ColorModel=${cupsColorFlag}`,
+    "-o", `media=${cupsMediaString}`,
+    "-o", "print-scaling=fit",
+    "-o", "collate=true",
+    "-o", cupsOrientationFlag,
+  ];
+  if (cupsRangeFlag) lpArgs.push("-P", selectedPages.join(","));
+  lpArgs.push(safePdfPath);
 
-  exec(cmd, (error, stdout, stderr) => {
-    if (error) {   // printing failed: give the credits back and KEEP the file
-      logSystem("PRINT_FAILED", `${isGuest ? "Guest" : "RFID " + rfid}: ${String(stderr || error.message).slice(0, 150)}, ${totalCost} credits refunded`);
-      db.prepare(`UPDATE ${logTable} SET status = 'failed' WHERE id = ?`).run(logId);
-      if (isGuest) addGuestCredit(totalCost);
-      else {
-        const returned = db.transaction(() => {
-          const result = restoreRfidCredits(db, rfid, "print", String(logId));
-          db.prepare("INSERT INTO transactions (rfid, type, size, credits) VALUES (?, 'adjust', ?, ?)")
-            .run(rfid, "Print refunded: print submission failed", result.returned);
-          return result.returned;
-        })();
-        if (returned < totalCost) {
-          logSystem("PRINT_REFUND_PARTIAL", `RFID ${rfid}: ${totalCost - returned} credits had expired before failed job ${logId} was refunded`);
-        }
+  execFile("lp", lpArgs, { timeout: 120000 }, (error, stdout, stderr) => {
+    if (error) {
+      try {
+        db.prepare(`
+          INSERT INTO ${logTable} (session_id, rfid, status, pages, copies, file_name, color_mode, credits_charged)
+          VALUES (?, ?, 'failed', ?, ?, ?, ?, 0)
+        `).run(sessionId, rfid, selectedPages.length, copies, fileName ?? path.basename(safePdfPath), colorMode);
+      } catch (logError) {
+        console.error("Could not record failed print submission:", logError);
       }
+      logSystem("PRINT_FAILED", `${isGuest ? "Guest" : "RFID " + rfid}: ${String(stderr || error.message).slice(0, 150)}; no credits charged`);
       releasePrintClaim();
-      return res.status(500).json({ error: stderr || error.message });
+      return res.status(500).json({ error: String(stderr || error.message || "CUPS rejected the print job.") });
     }
 
-        // [EDIT 3] Only a successful print removes the uploaded file
+    const jobId = (String(stdout).match(/request id is (\S+)/) ?? [])[1];
+    let logId: number;
+    try {
+      if (isGuest) {
+        if (!tryDeductGuestCredits(totalCost)) {
+          if (jobId) execFile("cancel", [jobId], () => {});
+          releasePrintClaim();
+          const availableCredits = getGuestCredits();
+          const jamActive = getJam().active;
+          return res.status(403).json({
+            error: `Not enough credits. You have ${availableCredits}, this job needs ${totalCost}. Need ${Math.max(0, totalCost - availableCredits)} more credits.`,
+            errorCode: jamActive ? "BIN_STUCK_AND_INSUFFICIENT" : "INSUFFICIENT_CREDITS",
+            requiredCredits: totalCost,
+            availableCredits,
+            shortfall: Math.max(0, totalCost - availableCredits),
+            jamActive,
+          });
+        }
+        try {
+          const result = db.prepare(`
+            INSERT INTO guest_print_logs (session_id, rfid, status, pages, copies, file_name, color_mode, credits_charged, job_id)
+            VALUES (?, 'GUEST', 'queued', ?, ?, ?, ?, ?, ?)
+          `).run(sessionId, selectedPages.length, copies, fileName ?? path.basename(safePdfPath), colorMode, totalCost, jobId ?? null);
+          logId = Number(result.lastInsertRowid);
+        } catch (saveError) {
+          addGuestCredit(totalCost);
+          if (jobId) execFile("cancel", [jobId], () => {});
+          throw saveError;
+        }
+      } else {
+        expireRfidCredits(db);
+        const chargeAndLog = db.transaction(() => {
+          const charged = db.prepare("UPDATE users SET credits = credits - ? WHERE rfid = ? AND credits >= ?")
+            .run(totalCost, rfid, totalCost);
+          if (charged.changes === 0) return null;
+          const result = db.prepare(`
+            INSERT INTO print_logs (session_id, rfid, status, pages, copies, file_name, color_mode, credits_charged, job_id)
+            VALUES (?, ?, 'queued', ?, ?, ?, ?, ?, ?)
+          `).run(sessionId, rfid, selectedPages.length, copies, fileName ?? path.basename(safePdfPath), colorMode, totalCost, jobId ?? null);
+          const savedLogId = Number(result.lastInsertRowid);
+          consumeRfidCredits(db, rfid, totalCost, "print", String(savedLogId), "reserved");
+          return savedLogId;
+        });
+        const result = chargeAndLog();
+        if (result === null) {
+          if (jobId) execFile("cancel", [jobId], () => {});
+          releasePrintClaim();
+          return res.status(403).json({
+            error: "Not enough credits. The print job was cancelled before it started.",
+            errorCode: "INSUFFICIENT_CREDITS",
+          });
+        }
+        logId = result;
+      }
+    } catch (saveError) {
+      if (jobId) execFile("cancel", [jobId], () => {});
+      releasePrintClaim();
+      console.error("Could not save accepted print job:", saveError);
+      return res.status(500).json({ error: "Could not record the print job. Please ask staff; the queued job was cancelled." });
+    }
+
+    const jobDetails = `${fileName ?? path.basename(safePdfPath)} · ${selectedPages.length} page(s) × ${copies} cop${copies === 1 ? "y" : "ies"}, ${colorMode}`;
+    try {
+      db.prepare("INSERT INTO transactions (rfid, type, size, file_name, pages, copies, credits) VALUES (?, 'print', ?, ?, ?, ?, ?)")
+        .run(rfid, jobDetails, fileName ?? path.basename(safePdfPath), selectedPages.length, copies, totalCost);
+    } catch (transactionError) {
+      console.error("Print transaction log failed:", transactionError);
+    }
+    if (isGuest && getGuestCredits() <= 0) endGuestSession();
     if (filePath && filePath !== pdfPath) fs.unlink(filePath, () => {});
     fs.unlink(pdfPath, () => {});
     deleteSession(sessionId);
 
-    if (isGuest) {
-      try {
-        db.prepare("INSERT INTO transactions (rfid, type, size, credits) VALUES ('GUEST', 'print', ?, ?)")
-          .run(`${selectedPages.length} page(s), ${colorMode}`, totalCost);
-      } catch (e) { console.error("guest print transaction log failed:", e); }
-      if (getGuestCredits() <= 0) endGuestSession();   // keep the session if credits are left over
-    } else {
-      db.prepare("INSERT INTO transactions (rfid, type, size, credits) VALUES (?, 'print', ?, ?)")
-        .run(rfid, `${selectedPages.length} page(s), ${colorMode}`, totalCost);
-    }
-
-    const jobId = (stdout.match(/request id is (\S+)/) ?? [])[1];
-    db.prepare(`UPDATE ${logTable} SET status = ?, job_id = ?, completed_at = ? WHERE id = ?`)
-      .run(jobId ? "queued" : "completed", jobId ?? null, jobId ? null : new Date().toISOString(), logId);
-    if (!isGuest && !jobId) {
-      commitRfidCreditReservation(db, rfid, "print", String(logId));
-    }
-    if (jobId && /^[A-Za-z0-9_.-]+$/.test(jobId)) {
-      printJobs.set(jobId, { rfid, totalCost, isGuest, refunded: false, logTable, logId });
-      watchJob(jobId, 120000 + selectedPages.length * 20000, () => {
+    if (!jobId) {
+      const completed = recordSuccessfulPrintUsage(logTable, logId);
+      if (completed && !isGuest) commitRfidCreditReservation(db, rfid, "print", String(logId));
+    } else if (/^[A-Za-z0-9_.-]+$/.test(jobId)) {
+      printJobs.set(jobId, { rfid, totalCost, isGuest, refunded: false, logTable, logId, pages: selectedPages.length, copies });
+      watchJob(jobId, 120000 + selectedPages.length * copies * 20000, () => {
         cancelledJobs.add(jobId);
         const refunded = refundPrintJob(jobId, "Print refunded: the job did not finish");
         if (refunded === null) return;
@@ -672,17 +777,19 @@ router.post("/api/print/qr-confirm/:sessionId", async (req, res) => {
         } catch {}
         if (Date.now() - lastPrinterMail > 60 * 60 * 1000) {
           lastPrinterMail = Date.now();
-          sendMail("Printer problem", "A print job was stuck for several minutes and was cancelled. Please check the printer for paper, ink or a jam.");
+          sendMail("Printer problem", "A print job was stuck and cancelled. Please check the printer for paper, ink or a jam.");
         }
       });
     }
-
+    releasePrintClaim();
     res.json({
       success: true,
-      output: stdout.trim(),
+      output: String(stdout).trim(),
       jobId: jobId ?? null,
       creditsCharged: totalCost,
       pagesPrinted: selectedPages.length,
+      copies,
+      totalPagesPrinted: selectedPages.length * copies,
       colorMode,
       paperSize,
       layout,

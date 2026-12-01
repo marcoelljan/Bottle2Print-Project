@@ -444,37 +444,40 @@ export default function App() {
             color: "var(--kiosk-text, #fff)",
             textAlign: "center",
             boxSizing: "border-box",
+            fontSize: 16,
           }}
         >
-          <div style={{ fontSize: 64, lineHeight: 1, color: blockedCard.status === "expired" ? "#e74c3c" : "#f0a500" }}>!</div>
-          <h1 id="blocked-card-title" style={{ margin: 0, fontSize: 30 }}>
-            Your RFID card is {blockedCard.status}
-          </h1>
-          <p style={{ margin: 0, maxWidth: 520, fontSize: 17, color: "var(--kiosk-muted, #aaa)" }}>
-            Please contact the administrator to reactivate your card.
-            {blockedCard.reason === "auto_expired" ? " Its validity period has ended." : ""}
-          </p>
-          <button
-            type="button"
-            onClick={() => {
-              setBlockedCard(null);
-              setScreen("home");
-            }}
-            style={{
-              marginTop: 8,
-              minHeight: 46,
-              padding: "10px 24px",
-              borderRadius: 9,
-              border: "1px solid var(--kiosk-border-strong, #666)",
-              background: "var(--kiosk-surface-hover, #263238)",
-              color: "var(--kiosk-text, #fff)",
-              fontSize: 15,
-              fontWeight: 700,
-              cursor: "pointer",
-            }}
-          >
-            Back to home
-          </button>
+          <section style={{ width: "min(560px, 100%)", padding: "32px 28px", boxSizing: "border-box", borderRadius: 18, border: "1px solid var(--kiosk-border-strong, #666)", background: "var(--card-bg, #20252b)", color: "var(--text-primary, #fff)", boxShadow: "0 18px 48px #0008" }}>
+            <div aria-hidden="true" style={{ fontSize: 76, lineHeight: 1, fontWeight: 900, color: blockedCard.status === "expired" ? "#ff6559" : "#ffd166" }}>!</div>
+            <h1 id="blocked-card-title" style={{ margin: "16px 0 12px", fontSize: 30, lineHeight: 1.2, color: "var(--text-primary, #fff)" }}>
+              Your RFID card is {blockedCard.status}
+            </h1>
+            <p style={{ margin: 0, fontSize: 17, fontWeight: 600, lineHeight: 1.5, color: "var(--text-secondary, #d3d8df)" }}>
+              Please contact the administrator to reactivate your card.
+              {blockedCard.reason === "auto_expired" ? " Its validity period has ended." : ""}
+            </p>
+            <button
+              type="button"
+              onClick={() => {
+                setBlockedCard(null);
+                setScreen("home");
+              }}
+              style={{
+                marginTop: 22,
+                minHeight: 52,
+                padding: "10px 24px",
+                borderRadius: 9,
+                border: "1px solid var(--kiosk-border-strong, #666)",
+                background: "var(--kiosk-surface-hover, #263238)",
+                color: "var(--kiosk-text, #fff)",
+                fontSize: 16,
+                fontWeight: 700,
+                cursor: "pointer",
+              }}
+            >
+              Back to home
+            </button>
+          </section>
           <div style={{ fontSize: 12, color: "var(--kiosk-muted, #aaa)" }}>Returning to home in 10 seconds.</div>
         </div>
       )}

@@ -18,10 +18,10 @@ import KioskThemeToggle from "../components/KioskThemeToggle";
 
 interface Props { onBack: () => void; theme: "dark" | "light"; onToggleTheme: () => void; }
 interface User { rfid: string; name: string; studentId: string; credits: number; }
-interface PrintPricing { bwCreditsPerPage: number; colorCreditsPerPage: number; }
+interface PrintPricing { bwCreditsPerPage: number; colorCreditsPerPage: number; maxCopiesPerJob: number; }
 
 type Step = "choice" | "rfid" | "qr" | "confirm" | "guest-deposit" | "printing" | "success" | "error";
-type PaperSize = "A4" | "Letter" | "Long";
+type PaperSize = "A4" | "Letter" | "4x6" | "3.5x5" | "Postcard";
 type Layout = "portrait" | "landscape";
 
 type SensorStepStatus = "pending" | "running" | "pass" | "fail";
@@ -45,15 +45,19 @@ const STATUS_COLOR: Record<SensorStepStatus, string> = {
 };
 
 const PAPER_DIMS: Record<PaperSize, { w: number; h: number }> = {
-  Letter: { w: 8.5,  h: 11 },
   A4:     { w: 8.27, h: 11.69 },
-  Long:   { w: 8.5,  h: 13 },
+  Letter: { w: 8.5,  h: 11 },
+  "4x6": { w: 4, h: 6 },
+  "3.5x5": { w: 3.5, h: 5 },
+  Postcard: { w: 4, h: 6 },
 };
 
 const PAPER_SIZES: { value: PaperSize; label: string; sub: string }[] = [
-  { value: "Letter", label: "Short", sub: "8.5 × 11 in" },
   { value: "A4",     label: "A4",    sub: "8.27 × 11.69 in" },
-  { value: "Long",   label: "Long",  sub: "8.5 × 13 in" },
+  { value: "Letter", label: "Letter", sub: "8.5 × 11 in" },
+  { value: "4x6", label: "4 × 6", sub: "4 × 6 in" },
+  { value: "3.5x5", label: "3.5 × 5", sub: "3.5 × 5 in" },
+  { value: "Postcard", label: "Postcard", sub: "4 × 6 in" },
 ];
 
 function countSelectedPages(range: string, total: number): number | null {
@@ -76,7 +80,8 @@ async function fetchPrintPricing(): Promise<PrintPricing> {
   const pricing: PrintPricing = await res.json();
   if (
     !Number.isSafeInteger(pricing.bwCreditsPerPage) || pricing.bwCreditsPerPage < 1 || pricing.bwCreditsPerPage > 1_000_000 ||
-    !Number.isSafeInteger(pricing.colorCreditsPerPage) || pricing.colorCreditsPerPage < 1 || pricing.colorCreditsPerPage > 1_000_000
+    !Number.isSafeInteger(pricing.colorCreditsPerPage) || pricing.colorCreditsPerPage < 1 || pricing.colorCreditsPerPage > 1_000_000 ||
+    !Number.isSafeInteger(pricing.maxCopiesPerJob) || pricing.maxCopiesPerJob < 1 || pricing.maxCopiesPerJob > 100
   ) {
     throw new Error("The kiosk received invalid print pricing.");
   }
@@ -92,8 +97,9 @@ export default function PrintScreen({ onBack, theme, onToggleTheme }: Props) {
   const [pageCount, setPageCount] = useState<number | null>(null);
   const [supportsLandscape, setSupportsLandscape] = useState<boolean>(false);
   const [colorMode, setColorMode] = useState<"bw" | "color">("bw");
-  const [paperSize, setPaperSize] = useState<PaperSize>("Letter");
+  const [paperSize, setPaperSize] = useState<PaperSize>("A4");
   const [layout, setLayout] = useState<Layout>("portrait");
+  const [copies, setCopies] = useState(1);
   const [pageRange, setPageRange] = useState<"all" | string>("all");
   const [printPricing, setPrintPricing] = useState<PrintPricing | null>(null);
   const [pricingLoading, setPricingLoading] = useState(true);
@@ -338,7 +344,16 @@ export default function PrintScreen({ onBack, theme, onToggleTheme }: Props) {
   const creditsPerPage = colorMode === "color"
     ? printPricing?.colorCreditsPerPage ?? 0
     : printPricing?.bwCreditsPerPage ?? 0;
-  const creditCost = (selectedPageCount ?? 0) * creditsPerPage;
+  const costPerCopy = (selectedPageCount ?? 0) * creditsPerPage;
+  const creditCost = costPerCopy * copies;
+  const activeCredits = user?.credits ?? guestCredits;
+  const maxAffordableCopies = costPerCopy > 0
+    ? Math.min(printPricing?.maxCopiesPerJob ?? 1, Math.floor(activeCredits / costPerCopy))
+    : 1;
+  const maxSelectableCopies = user || showGuestBadge
+    ? Math.max(1, maxAffordableCopies)
+    : printPricing?.maxCopiesPerJob ?? 1;
+  const copiesCostTooHigh = (user || showGuestBadge) && creditCost > activeCredits;
 
   const requestedPreviewRange = pageRange === "all" ? "all" : customRange.trim();
   const [previewRange, setPreviewRange] = useState("all");
@@ -396,6 +411,12 @@ export default function PrintScreen({ onBack, theme, onToggleTheme }: Props) {
           setStep("error");
           return;
         }
+        if (j.state === "failed") {
+          setPrintCancelled(true);
+          setErrorMsg("The printer could not confirm that the job finished. Credits were refunded. Please check with staff before trying again.");
+          setStep("error");
+          return;
+        }
         if (j.state === "attention") setPrintHint(j.reason + " Check that the paper size selected matches the paper loaded in the printer.");
         else if (Date.now() - started > 20000) setPrintHint("Taking longer than usual. Check that the paper size selected matches the paper loaded in the printer, or ask staff.");
         else setPrintHint("");
@@ -417,6 +438,7 @@ export default function PrintScreen({ onBack, theme, onToggleTheme }: Props) {
           paperSize,
           layout: supportsLandscape ? layout : "portrait",
           pageRange: pageRange === "all" ? "all" : customRange,
+          copies,
           pricing: printPricing,
         }),
       });
@@ -740,6 +762,58 @@ export default function PrintScreen({ onBack, theme, onToggleTheme }: Props) {
                   <option value="color">Color · {printPricing?.colorCreditsPerPage ?? "—"}/pg</option>
                 </select>
               </div>
+
+              <div style={{ ...infoRow, alignItems: "center", borderBottom: "none", paddingBottom: 4 }}>
+                <span style={infoLabel}>Copies</span>
+                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                  <button
+                    type="button"
+                    aria-label="Decrease copies"
+                    disabled={copies <= 1}
+                    onClick={() => setCopies(value => Math.max(1, value - 1))}
+                    style={{ ...copyButton, opacity: copies <= 1 ? 0.5 : 1 }}
+                  >−</button>
+                  <input
+                    aria-label="Number of copies"
+                    type="number"
+                    min={1}
+                    max={maxSelectableCopies}
+                    step={1}
+                    value={copies}
+                    onChange={event => {
+                      const value = Number(event.target.value);
+                      if (event.target.value === "") return;
+                      if (Number.isSafeInteger(value) && value >= 1 && value <= maxSelectableCopies) setCopies(value);
+                    }}
+                    style={{ ...selectStyle, width: 76, minHeight: 48, textAlign: "center" }}
+                  />
+                  <button
+                    type="button"
+                    aria-label="Increase copies"
+                    disabled={copies >= maxSelectableCopies}
+                    onClick={() => setCopies(value => Math.min(maxSelectableCopies, value + 1))}
+                    style={{ ...copyButton, opacity: copies >= maxSelectableCopies ? 0.5 : 1 }}
+                  >+</button>
+                </div>
+              </div>
+              <div style={{ fontSize: 14, color: "var(--kiosk-text-secondary)" }}>
+                {selectedPageCount ?? 0} pages × {copies} {copies === 1 ? "copy" : "copies"} × {creditsPerPage} credits = {creditCost} credits
+              </div>
+              {copies > 1 && (
+                <div style={{ fontSize: 14, fontWeight: 600, color: "var(--kiosk-accent-text)" }}>
+                  Make sure enough paper is loaded.
+                </div>
+              )}
+              {copies < (printPricing?.maxCopiesPerJob ?? 10) && maxAffordableCopies <= copies && activeCredits > 0 && (
+                <div style={{ fontSize: 14, fontWeight: 600, color: "var(--kiosk-danger-text)" }}>
+                  Not enough credits for more copies.
+                </div>
+              )}
+              {copiesCostTooHigh && (
+                <div style={{ fontSize: 14, fontWeight: 600, color: "var(--kiosk-danger-text)" }}>
+                  Not enough credits for {copies} {copies === 1 ? "copy" : "copies"}.
+                </div>
+              )}
 
               <div style={{ ...infoRow, borderBottom: "none" }}>
                 <span style={{ fontSize: 16, fontWeight: 700, color: "var(--kiosk-text-secondary)" }}>Total Cost</span>
@@ -1091,6 +1165,11 @@ const selectStyle: React.CSSProperties = {
   minHeight: 46, maxWidth: "65%", padding: "8px 10px", borderRadius: "6px", fontSize: 16, fontWeight: 600,
   background: "var(--kiosk-input)", color: "var(--kiosk-text)", border: "1px solid var(--kiosk-border-strong)",
   cursor: "pointer", outline: "none",
+};
+const copyButton: React.CSSProperties = {
+  minWidth: 48, minHeight: 48, borderRadius: 8, border: "1px solid var(--kiosk-border-strong)",
+  background: "var(--kiosk-surface-hover)", color: "var(--kiosk-text)", fontSize: 24, fontWeight: 700,
+  cursor: "pointer",
 };
 const primaryBtn = (active: boolean): React.CSSProperties => ({
   flex: 1.2, minHeight: 52, padding: "12px 10px", borderRadius: 8, fontWeight: 700, fontSize: 15,

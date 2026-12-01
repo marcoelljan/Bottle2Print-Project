@@ -48,6 +48,7 @@ interface Redemption {
   discountPhp: number;
   amountDuePhp: number;
   creditsPerPesoUsed: number;
+  snapshotEstimated?: boolean;
   status: RedemptionStatus;
   requestedAt: string;
   resolutionNote: string | null;
@@ -658,11 +659,11 @@ export default function AdminRewardsPanel({ token }: { token: string }) {
             <article key={redemption.id} style={cardStyle}>
               <div>
                 <strong style={{ color: "var(--admin-text)" }}>{redemption.rewardTitle}</strong>
-                <span style={{ marginLeft: 8, color: "var(--admin-muted)", fontSize: 11 }}>{redemption.status}</span>
+                <span style={{ marginLeft: 8, color: statusColor(redemption.status), fontSize: 12, fontWeight: 800, textTransform: "capitalize" }}>{redemption.status}</span>
                 <div style={helperText}>
-                  {redemption.userName} · RFID {redemption.rfid} · Price ₱{redemption.pricePhp.toFixed(2)} · {redemption.creditsApplied} credits · Discount ₱{redemption.discountPhp.toFixed(2)} · Amount due ₱{redemption.amountDuePhp.toFixed(2)}
+                  Offer {redemption.rewardTitle} · {redemption.userName} · RFID {redemption.rfid} · Offer price ₱{redemption.pricePhp.toFixed(2)} · {redemption.creditsApplied} credits used · Discount ₱{redemption.discountPhp.toFixed(2)} · Amount to collect ₱{redemption.amountDuePhp.toFixed(2)}
                 </div>
-                <div style={helperText}>{new Date(`${redemption.requestedAt.replace(" ", "T")}Z`).toLocaleString()} · rate {redemption.creditsPerPesoUsed} credits/₱</div>
+                <div style={helperText}>{new Date(`${redemption.requestedAt.replace(" ", "T")}Z`).toLocaleString()} · rate {redemption.creditsPerPesoUsed} credits/₱{redemption.snapshotEstimated ? " · estimated from current rate" : " · redemption-time snapshot"}</div>
                 {redemption.resolutionNote && <div style={helperText}>{redemption.resolutionNote}</div>}
               </div>
               <StatusActions item={redemption} saving={saving} onUpdate={(status) => void updateStatus("redemptions", redemption, status)} />
@@ -765,6 +766,12 @@ const sectionStyle: React.CSSProperties = {
   background: "var(--admin-surface)",
 };
 const sectionTitle: React.CSSProperties = { margin: "0 0 10px", color: "var(--admin-text)", fontSize: 16 };
+function statusColor(status: string) {
+  if (status === "approved" || status === "ready" || status === "fulfilled") return "var(--kiosk-success-text)";
+  if (status === "declined" || status === "cancelled") return "var(--kiosk-danger-text)";
+  return "var(--kiosk-accent-text)";
+}
+
 const helperText: React.CSSProperties = { color: "var(--admin-muted)", fontSize: 12, marginTop: 5, lineHeight: 1.5, textAlign: "left" };
 const labelStyle: React.CSSProperties = { color: "var(--admin-muted)", fontSize: 11, display: "grid", gap: 5, minWidth: 0, alignContent: "start", alignItems: "stretch", textAlign: "left" };
 const cardStyle: React.CSSProperties = {
