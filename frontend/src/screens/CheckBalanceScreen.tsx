@@ -6,6 +6,7 @@ import { API } from "../config";
 import { getOfferImageSource, handleOfferImageError } from "../offerImage";
 import { AlertTriangleIcon, CreditCardIcon, PrintIcon, RecyclingIcon } from "../components/KioskIcons";
 import KioskThemeToggle from "../components/KioskThemeToggle";
+import RewardRedeemModal from "../components/RewardRedeemModal";
 
 interface Props {
   onBack: () => void;
@@ -570,79 +571,22 @@ export default function CheckBalanceScreen({
               </section>
 
               {selectedOffer && (
-                <div role="dialog" aria-modal="true" aria-labelledby="selected-offer-title" style={{ ...overlay, zIndex: 10500 }}>
-                  <div style={{ ...modal, width: "min(540px, 100%)", maxHeight: "calc(100% - 24px)", overflowY: "auto", textAlign: "left" }}>
-                    <button type="button" onClick={() => setSelectedOfferId(null)} style={{ ...smallButton, minHeight: 48, marginBottom: 12 }}>← Back to offers</button>
-                    <img src={getOfferImageSource(selectedOffer.image)} alt={selectedOffer.title} onError={handleOfferImageError} style={{ width: "100%", maxHeight: 210, objectFit: "cover", borderRadius: 9 }} />
-                    <h2 id="selected-offer-title" style={{ fontSize: 22, color: "var(--kiosk-text)", margin: "12px 0 6px" }}>{selectedOffer.title}</h2>
-                    {selectedOffer.isNew && <span style={{ display: "inline-flex", padding: "3px 8px", borderRadius: 12, background: "#f0a500", color: "#171717", fontSize: 12, fontWeight: 800 }}>NEW</span>}
-                    <div style={{ color: "var(--kiosk-text-secondary)", fontSize: 16, lineHeight: 1.5, marginTop: 8 }}>{selectedOffer.description || "No description provided."}</div>
-                    {selectedOffer.terms && <div style={{ color: "var(--kiosk-text-secondary)", fontSize: 14, fontWeight: 500, lineHeight: 1.5, marginTop: 8 }}>{selectedOffer.terms}</div>}
-                    <div style={{ color: "var(--kiosk-accent-text)", fontSize: 15, fontWeight: 700, marginTop: 12 }}>
-                      Availability: {selectedOffer.quantityAvailable === null ? "Unlimited" : `${selectedOffer.quantityAvailable} available`}
-                      {selectedOffer.endsOn ? ` · ends ${selectedOffer.endsOn}` : ""}
-                    </div>
-                    <div style={{ fontSize: 16, color: "var(--kiosk-text)", fontWeight: 700, marginTop: 10 }}>
-                      Price: {selectedOffer.priceCredits} credits
-                    </div>
-                    <label style={{ display: "block", color: "var(--kiosk-text-secondary)", fontSize: 16, fontWeight: 600, marginTop: 14 }}>
-                      Credits to apply (up to {selectedOffer.maxCreditsUsable})
-                      <input
-                        type="range"
-                        min={0}
-                        max={selectedOffer.maxCreditsUsable}
-                        step={1}
-                        value={Math.min(creditsToApply[selectedOffer.id] ?? 0, selectedOffer.maxCreditsUsable)}
-                        onChange={event => setCreditsToApply(current => ({ ...current, [selectedOffer.id]: Number(event.target.value) }))}
-                        style={{ display: "block", width: "100%", marginTop: 8, minHeight: 36 }}
-                      />
-                    </label>
-                    <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center", marginTop: 8 }}>
-                      <input
-                        aria-label={`Credits to apply for ${selectedOffer.title}`}
-                        type="number"
-                        min={0}
-                        max={selectedOffer.maxCreditsUsable}
-                        step={1}
-                        value={Math.min(creditsToApply[selectedOffer.id] ?? 0, selectedOffer.maxCreditsUsable)}
-                        onChange={event => {
-                          const raw = event.target.value;
-                          const value = Number(raw);
-                          if (raw !== "" && Number.isSafeInteger(value)) {
-                            setCreditsToApply(current => ({ ...current, [selectedOffer.id]: Math.min(selectedOffer.maxCreditsUsable, Math.max(0, value)) }));
-                          }
-                        }}
-                        style={{ width: 120, minHeight: 48, padding: "8px 10px", borderRadius: 6, border: "1px solid var(--kiosk-border-strong)", background: "var(--kiosk-surface)", color: "var(--kiosk-text)", fontSize: 16 }}
-                      />
-                      <button type="button" onClick={() => setCreditsToApply(current => ({ ...current, [selectedOffer.id]: selectedOffer.maxCreditsUsable }))} style={{ ...smallButton, minHeight: 48 }}>Use max</button>
-                      <button type="button" onClick={() => setCreditsToApply(current => ({ ...current, [selectedOffer.id]: 0 }))} style={{ ...smallButton, minHeight: 48 }}>Use none</button>
-                    </div>
-                    <div style={{ marginTop: 12, padding: 12, borderRadius: 8, background: "var(--kiosk-surface-hover)", color: "var(--kiosk-text-secondary)", fontSize: 15, fontWeight: 600, lineHeight: 1.7 }}>
-                      <div>Price: {selectedOffer.priceCredits} credits</div>
-                      <div>Credits applied: {creditsToApply[selectedOffer.id] ?? 0}</div>
-                      <div>Discount: {creditsToApply[selectedOffer.id] ?? 0} credits</div>
-                      <div style={{ color: "var(--kiosk-accent-text)", fontWeight: 800 }}>
-                        Pay at pickup: ₱{(rewardPreviews[selectedOffer.id]?.amountDuePhp ?? selectedOffer.pricePhp).toFixed(2)}
-                      </div>
-                    </div>
-                    <div style={{ fontSize: 14, color: "var(--kiosk-text-secondary)", fontWeight: 500, lineHeight: 1.5, marginTop: 12 }}>
-                      Redemptions are reviewed by the organization. Credits are deducted when you submit and eligible credits are returned if a request is declined.
-                      Payment and pickup are confirmed by the organization.
-                    </div>
-                    <div style={{ fontSize: 14, color: "var(--kiosk-text-secondary)", fontWeight: 500, lineHeight: 1.5, marginTop: 8 }}>
-                      Credit expiry is separate from RFID card expiry. New credits expire {rewards?.creditValidityDays ?? 180} days after earning; earliest current expiry: {rewards?.creditExpirationDate ?? "not available"}.
-                    </div>
-                    {rewardsError && <div role="alert" style={{ color: "var(--kiosk-danger-text)", fontSize: 14, fontWeight: 600, marginTop: 8 }}>{rewardsError}</div>}
-                    <button
-                      type="button"
-                      disabled={rewardsBusyId !== null || !rewardPreviews[selectedOffer.id] || rewardPreviews[selectedOffer.id].creditsApplied !== (creditsToApply[selectedOffer.id] ?? 0)}
-                      onClick={() => void submitReward(selectedOffer)}
-                      style={{ ...confirmBtn, width: "100%", minHeight: 52, marginTop: 12, opacity: rewardsBusyId !== null ? 0.55 : 1 }}
-                    >
-                      {rewardsBusyId === selectedOffer.id ? "Submitting..." : "Confirm offer request"}
-                    </button>
-                  </div>
-                </div>
+                <RewardRedeemModal
+                  offer={selectedOffer}
+                  creditsApplied={creditsToApply[selectedOffer.id] ?? 0}
+                  preview={rewardPreviews[selectedOffer.id]}
+                  submitting={rewardsBusyId === selectedOffer.id}
+                  submitDisabled={
+                    rewardsBusyId !== null ||
+                    !rewardPreviews[selectedOffer.id] ||
+                    rewardPreviews[selectedOffer.id].creditsApplied !== (creditsToApply[selectedOffer.id] ?? 0)
+                  }
+                  error={rewardsError}
+                  creditExpiryMessage={`Credit expiry is separate from RFID card expiry. New credits expire ${rewards?.creditValidityDays ?? 180} days after earning; earliest current expiry: ${rewards?.creditExpirationDate ?? "not available"}.`}
+                  onCreditsChange={credits => setCreditsToApply(current => ({ ...current, [selectedOffer.id]: credits }))}
+                  onCancel={() => setSelectedOfferId(null)}
+                  onSubmit={() => void submitReward(selectedOffer)}
+                />
               )}
 
               {/* credit & impact info */}

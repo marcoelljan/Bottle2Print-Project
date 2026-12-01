@@ -29,19 +29,19 @@ import {
 const router = Router();
 const PI_IP = process.env.PI_IP || "localhost";
 
-const VALID_PAPER_SIZES = ["A4", "Letter", "4x6", "3.5x5", "Postcard", "Long"] as const;
-type PaperSize = typeof VALID_PAPER_SIZES[number];
-const DEFAULT_PAPER_SIZE: PaperSize = "A4";
+const PAPER_SIZE_MEDIA = [
+  { value: "A4", cupsMedia: "A4" },
+  { value: "Letter", cupsMedia: "Letter" },
+  { value: "Long", cupsMedia: "Custom.8.5x13in" },
+] as const;
+type PaperSize = typeof PAPER_SIZE_MEDIA[number]["value"];
 
 const VALID_LAYOUTS = ["portrait", "landscape"] as const;
 type Layout = typeof VALID_LAYOUTS[number];
 const DEFAULT_LAYOUT: Layout = "portrait";
 
-function sanitizePaperSize(input: unknown): PaperSize {
-  if (typeof input === "string" && VALID_PAPER_SIZES.includes(input as PaperSize)) {
-    return input as PaperSize;
-  }
-  return DEFAULT_PAPER_SIZE;
+function isPaperSize(input: unknown): input is PaperSize {
+  return PAPER_SIZE_MEDIA.some(size => size.value === input);
 }
 
 function sanitizeLayout(input: unknown): Layout {
@@ -52,8 +52,9 @@ function sanitizeLayout(input: unknown): Layout {
 }
 
 function getCupsMediaString(size: PaperSize): string {
-  if (size === "Long") return "Custom.8.5x13in";
-  return size;
+  const option = PAPER_SIZE_MEDIA.find(candidate => candidate.value === size);
+  if (!option) throw new Error(`Unsupported paper size: ${size}`);
+  return option.cupsMedia;
 }
 
 function getCupsOrientationFlag(layout: Layout): string {
@@ -555,7 +556,15 @@ router.post("/api/print/qr-confirm/:sessionId", async (req, res) => {
   };
 
   const colorMode: "bw" | "color" = req.body.colorMode === "color" ? "color" : "bw";
-  const paperSize = sanitizePaperSize(req.body.paperSize);
+  const paperSizeInput: unknown = req.body.paperSize;
+  if (!isPaperSize(paperSizeInput)) {
+    releasePrintClaim();
+    return res.status(400).json({
+      error: "Paper size must be A4, Letter, or Long.",
+      errorCode: "INVALID_PAPER_SIZE",
+    });
+  }
+  const paperSize = paperSizeInput;
   const layout = sanitizeLayout(req.body.layout);
   const rangeInput: string = (req.body.pageRange ?? "all").trim();
 

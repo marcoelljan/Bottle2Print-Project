@@ -21,7 +21,7 @@ interface User { rfid: string; name: string; studentId: string; credits: number;
 interface PrintPricing { bwCreditsPerPage: number; colorCreditsPerPage: number; maxCopiesPerJob: number; }
 
 type Step = "choice" | "rfid" | "qr" | "confirm" | "guest-deposit" | "printing" | "success" | "error";
-type PaperSize = "A4" | "Letter" | "4x6" | "3.5x5" | "Postcard";
+type PaperSize = "A4" | "Letter" | "Long";
 type Layout = "portrait" | "landscape";
 
 type SensorStepStatus = "pending" | "running" | "pass" | "fail";
@@ -44,21 +44,15 @@ const STATUS_COLOR: Record<SensorStepStatus, string> = {
   pending: "var(--kiosk-border-strong)", running: "var(--kiosk-accent-text)", pass: "var(--kiosk-success-text)", fail: "var(--kiosk-danger-text)",
 };
 
-const PAPER_DIMS: Record<PaperSize, { w: number; h: number }> = {
-  A4:     { w: 8.27, h: 11.69 },
-  Letter: { w: 8.5,  h: 11 },
-  "4x6": { w: 4, h: 6 },
-  "3.5x5": { w: 3.5, h: 5 },
-  Postcard: { w: 4, h: 6 },
-};
-
-const PAPER_SIZES: { value: PaperSize; label: string; sub: string }[] = [
-  { value: "A4",     label: "A4",    sub: "8.27 × 11.69 in" },
-  { value: "Letter", label: "Letter", sub: "8.5 × 11 in" },
-  { value: "4x6", label: "4 × 6", sub: "4 × 6 in" },
-  { value: "3.5x5", label: "3.5 × 5", sub: "3.5 × 5 in" },
-  { value: "Postcard", label: "Postcard", sub: "4 × 6 in" },
+const PAPER_SIZES: { value: PaperSize; label: string; widthIn: number; heightIn: number }[] = [
+  { value: "A4", label: "A4", widthIn: 8.27, heightIn: 11.69 },
+  { value: "Letter", label: "Letter", widthIn: 8.5, heightIn: 11 },
+  { value: "Long", label: "Long", widthIn: 8.5, heightIn: 13 },
 ];
+
+function normalizePaperSize(value: unknown): PaperSize {
+  return PAPER_SIZES.find(size => size.value === value)?.value ?? "A4";
+}
 
 function countSelectedPages(range: string, total: number): number | null {
   if (range === "all" || range.trim() === "") return total;
@@ -97,7 +91,8 @@ export default function PrintScreen({ onBack, theme, onToggleTheme }: Props) {
   const [pageCount, setPageCount] = useState<number | null>(null);
   const [supportsLandscape, setSupportsLandscape] = useState<boolean>(false);
   const [colorMode, setColorMode] = useState<"bw" | "color">("bw");
-  const [paperSize, setPaperSize] = useState<PaperSize>("A4");
+  const [paperSize, setPaperSize] = useState<PaperSize>("Letter");
+  const [paperSizeMenuOpen, setPaperSizeMenuOpen] = useState(false);
   const [layout, setLayout] = useState<Layout>("portrait");
   const [copies, setCopies] = useState(1);
   const [pageRange, setPageRange] = useState<"all" | string>("all");
@@ -457,7 +452,7 @@ export default function PrintScreen({ onBack, theme, onToggleTheme }: Props) {
           creditsCharged: data.creditsCharged ?? creditCost,
           pagesPrinted: data.pagesPrinted ?? selectedPageCount,
           colorMode: data.colorMode ?? colorMode,
-          paperSize: data.paperSize ?? paperSize,
+          paperSize: normalizePaperSize(data.paperSize ?? paperSize),
           layout: supportsLandscape ? layout : "portrait",
           output: data.output ?? "",
         });
@@ -612,9 +607,9 @@ export default function PrintScreen({ onBack, theme, onToggleTheme }: Props) {
               </div>
               {sessionId && (() => {
   const isLandscape = supportsLandscape && layout === "landscape";
-  const dims = PAPER_DIMS[paperSize];
-  const pw = isLandscape ? dims.h : dims.w;   // paper width as shown
-  const ph = isLandscape ? dims.w : dims.h;   // paper height as shown
+  const dims = PAPER_SIZES.find(size => size.value === paperSize) ?? PAPER_SIZES[0];
+  const pw = isLandscape ? dims.heightIn : dims.widthIn;
+  const ph = isLandscape ? dims.widthIn : dims.heightIn;
   const ratio = pw / ph;
 
   return (
@@ -688,16 +683,52 @@ export default function PrintScreen({ onBack, theme, onToggleTheme }: Props) {
 
                             <div style={{ ...infoRow, alignItems: "center" }}>
                 <span style={infoLabel}>Paper size</span>
-                <select
-                  value={paperSize}
-                  onChange={e => setPaperSize(e.target.value as PaperSize)}
-                  style={selectStyle}
-                >
-                  {PAPER_SIZES.map(ps => (
-                    <option key={ps.value} value={ps.value}>{ps.label} ({ps.sub})</option>
-                  ))}
-                </select>
-              </div>
+                              <div style={{ position: "relative", width: "65%", maxWidth: 330 }}>
+                                <button
+                                  type="button"
+                                  aria-haspopup="listbox"
+                                  aria-expanded={paperSizeMenuOpen}
+                                  onClick={() => setPaperSizeMenuOpen(open => !open)}
+                                  style={{ ...selectStyle, width: "100%", maxWidth: "none", minHeight: 52, textAlign: "left" }}
+                                >
+                                  {(() => {
+                                    const selected = PAPER_SIZES.find(size => size.value === paperSize) ?? PAPER_SIZES[0];
+                                    return `${selected.label} (${selected.widthIn} × ${selected.heightIn} in)`;
+                                  })()}
+                                </button>
+                                {paperSizeMenuOpen && (
+                                  <div
+                                    role="listbox"
+                                    aria-label="Paper size"
+                                    style={{
+                                      position: "absolute", zIndex: 20, top: "calc(100% + 4px)", right: 0, left: 0,
+                                      padding: 4, border: "1px solid var(--kiosk-border-strong)", borderRadius: 8,
+                                      background: "var(--kiosk-surface)", boxShadow: "0 8px 24px rgba(0,0,0,.35)",
+                                    }}
+                                  >
+                                    {PAPER_SIZES.map(size => (
+                                      <button
+                                        type="button"
+                                        role="option"
+                                        aria-selected={paperSize === size.value}
+                                        key={size.value}
+                                        onClick={() => {
+                                          setPaperSize(size.value);
+                                          setPaperSizeMenuOpen(false);
+                                        }}
+                                        style={{
+                                          display: "block", width: "100%", minHeight: 52, padding: "8px 12px",
+                                          border: 0, borderRadius: 6, background: paperSize === size.value ? "var(--kiosk-surface-hover)" : "transparent",
+                                          color: "var(--kiosk-text)", fontSize: 17, fontWeight: 700, textAlign: "left",
+                                        }}
+                                      >
+                                        {size.label} ({size.widthIn} × {size.heightIn} in)
+                                      </button>
+                                    ))}
+                                  </div>
+                                )}
+                              </div>
+                            </div>
               <div style={{ fontSize: 14, lineHeight: 1.45, color: "var(--kiosk-accent-text)", background: "var(--kiosk-warning-bg)", border: "1px solid var(--kiosk-warning-border)", borderRadius: 6, padding: "10px 12px" }}>
                 Select the same paper size that is loaded in the printer. A different size will not print.
               </div>
