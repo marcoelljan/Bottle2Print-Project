@@ -20,6 +20,7 @@ import { API } from "../config";
 import AdminRewardsPanel from "./AdminRewardsPanel";
 import AdminCardsPanel from "./AdminCardsPanel";
 import AdminPrinterInkPanel from "../components/AdminPrinterInkPanel";
+import AdminPrinterAlerts from "../components/AdminPrinterAlerts";
 
 interface Props {
   theme: "dark" | "light";
@@ -1929,6 +1930,7 @@ const adjustCredits = async (mode: "add" | "remove") => {
         </div>
       )}
       {jamMsg && <div style={{ padding: "6px 24px", color: jamMsg.startsWith("Jam cleared") || jamMsg.startsWith("Checking") ? "var(--kiosk-success-text)" : "var(--kiosk-danger-text)", fontSize: 12, flexShrink: 0 }}>{jamMsg}</div>}
+      {verified && passwordChanged && <AdminPrinterAlerts token={token ?? ""} />}
 
       <div style={tabBar}>
         {([

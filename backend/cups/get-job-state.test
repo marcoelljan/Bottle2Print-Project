@@ -5,8 +5,8 @@
   ATTR charset attributes-charset utf-8
   ATTR naturalLanguage attributes-natural-language en
   ATTR uri job-uri $uri
-  GROUP job-attributes-tag
   ATTR keyword requested-attributes job-state,job-state-reasons
+  GROUP job-attributes-tag
   STATUS successful-ok
   EXPECT job-state
   DISPLAY job-state

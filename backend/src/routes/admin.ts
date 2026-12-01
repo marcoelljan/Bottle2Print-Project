@@ -6,7 +6,7 @@ import path from "path";
 import multer from "multer";
 import nodemailer from "nodemailer";
 import { db } from "../db";
-import { exec } from "child_process";
+import { exec, execFile } from "child_process";
 import { clear as clearAlert, sendMail } from "../alerts";
 import { runDriveBackup, getBackupStatus, getBackupSettings, saveBackupSettings } from "../driveBackup";
 import { runEmailBackup, getEmailBackupStatus, getEmailBackupSettings, saveEmailBackupSettings } from "../emailBackup";
@@ -19,10 +19,17 @@ import { requestTofCal } from "../tofCal";
 import { clearVerified } from "../pinAuth";
 import { getPrintPricing, isValidMaxCopies, isValidPrintRate, savePrintPricing } from "../printPricing";
 import { getInkEstimates, replaceInkCartridge, saveInkYield, type InkCartridge } from "../printerInk";
+import { PRINTER_NAME } from "../printerConfig";
 import { anonymizeRfidHistory } from "../accountHistory";
 import { clearJam, getJam, notifyJamTofEmpty, requestJamClear } from "../jam";
 import { computeAdminAnalytics } from "../analytics";
 import { computeAnalyticsSummary } from "../analyticsSummary";
+import {
+  getOpenPrinterAlerts,
+  resolvePrinterAlert,
+  setPrinterAlertRefunded,
+} from "../printerAlerts";
+import { refundTrackedPrintJob, resumeTrackedPrintJob } from "./print";
 import { saveSystemConfig, type SystemConfig } from "../systemConfig";
 import {
   commitRfidCreditReservation,
@@ -376,6 +383,96 @@ router.post("/api/admin/login", async (req, res) => {
 });
 
 router.use("/api/admin", requireAuth);
+
+router.get("/api/admin/printer-alerts/events", (req: any, res) => {
+  res.status(200);
+  res.setHeader("Content-Type", "text/event-stream");
+  res.setHeader("Cache-Control", "no-cache, no-transform");
+  res.setHeader("Connection", "keep-alive");
+  res.flushHeaders?.();
+  let lastPayload = "";
+  const send = () => {
+    const payload = JSON.stringify(getOpenPrinterAlerts());
+    if (payload === lastPayload) return;
+    lastPayload = payload;
+    res.write(`event: alerts\ndata: ${payload}\n\n`);
+  };
+  send();
+  const heartbeat = setInterval(() => {
+    res.write(": keep-alive\n\n");
+    send();
+  }, 2000);
+  req.on("close", () => clearInterval(heartbeat));
+});
+
+router.get("/api/admin/printer-alerts", (_req, res) => {
+  const alerts = db.prepare(`
+    SELECT * FROM printer_alerts ORDER BY
+      CASE status WHEN 'open' THEN 0 ELSE 1 END,
+      created_at DESC, id DESC LIMIT 200
+  `).all();
+  res.json({ alerts });
+});
+
+router.post("/api/admin/printer-alerts/:id/resolve", (req: any, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isSafeInteger(id) || id < 1) return res.status(400).json({ error: "Invalid alert id." });
+  const isOpen = db.prepare("SELECT 1 FROM printer_alerts WHERE id = ? AND status = 'open'").get(id);
+  if (!isOpen) return res.status(404).json({ error: "Open alert not found." });
+  const finish = () => {
+    const alert = resolvePrinterAlert(id, req.admin.username);
+    if (!alert) return res.status(404).json({ error: "Alert not found." });
+    logActivity(req.admin.username, "PRINTER_ALERT_MANUALLY_RESOLVED", `${alert.type}: alert ${id}`);
+    res.json({ success: true, alert });
+  };
+  const hasOtherOpenAlerts = getOpenPrinterAlerts().some(alert => alert.id !== id);
+  if (hasOtherOpenAlerts) return finish();
+  execFile("cupsenable", [PRINTER_NAME], error => {
+    if (error) return res.status(500).json({ error: "Alert remains open because the printer queue could not be resumed." });
+    finish();
+  });
+});
+
+router.post("/api/admin/printer-alerts/:id/refund", async (req: any, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isSafeInteger(id) || id < 1) return res.status(400).json({ error: "Invalid alert id." });
+  const alert = db.prepare("SELECT * FROM printer_alerts WHERE id = ? AND status = 'open'").get(id) as
+    { job_id: string | null } | undefined;
+  if (!alert?.job_id) return res.status(404).json({ error: "No active print job is attached to this alert." });
+  try {
+    const refunded = await refundTrackedPrintJob(alert.job_id, "Print refunded: admin printer alert action");
+    if (refunded === null) return res.status(409).json({ error: "The job is already finished or refunded." });
+    setPrinterAlertRefunded(id, refunded);
+    logActivity(req.admin.username, "PRINTER_ALERT_JOB_REFUNDED", `Alert ${id}; job ${alert.job_id}; ${refunded > 0 ? `${refunded} credits returned` : "no credits deducted; pending charge released"}`);
+    res.json({ success: true, refunded });
+  } catch (error) {
+    console.error("Could not refund printer alert job:", error);
+    res.status(500).json({ error: "Could not cancel and refund the print job." });
+  }
+});
+
+router.post("/api/admin/printer-alerts/:id/reprint", async (req: any, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isSafeInteger(id) || id < 1) return res.status(400).json({ error: "Invalid alert id." });
+  const alert = db.prepare("SELECT * FROM printer_alerts WHERE id = ? AND status = 'open'").get(id) as
+    { job_id: string | null } | undefined;
+  if (!alert?.job_id) return res.status(404).json({ error: "No active print job is attached to this alert." });
+  const result = await resumeTrackedPrintJob(alert.job_id);
+  if (!result.success) return res.status(409).json({ error: result.error });
+  logActivity(req.admin.username, "PRINTER_ALERT_JOB_RETRIED", `Alert ${id}; job ${alert.job_id}`);
+  res.json({ success: true });
+});
+
+router.post("/api/admin/printer-alerts/:id/disable-printing", (req: any, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isSafeInteger(id) || id < 1) return res.status(400).json({ error: "Invalid alert id." });
+  const alert = db.prepare("SELECT type FROM printer_alerts WHERE id = ? AND status = 'open'").get(id) as
+    { type: string } | undefined;
+  if (!alert) return res.status(404).json({ error: "Open alert not found." });
+  setControl("print", true, `Out of service: ${alert.type.replace(/_/g, " ").toLowerCase()}`, req.admin.username);
+  logActivity(req.admin.username, "PRINTER_ALERT_PRINTING_DISABLED", `Alert ${id}; ${alert.type}`);
+  res.json({ success: true });
+});
 
 // ── Badge Count Routes ─────────────────────────────────────────────────────
 router.get("/api/admin/badges", (req: any, res) => {

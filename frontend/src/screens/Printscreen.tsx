@@ -19,6 +19,12 @@ import KioskThemeToggle from "../components/KioskThemeToggle";
 interface Props { onBack: () => void; theme: "dark" | "light"; onToggleTheme: () => void; }
 interface User { rfid: string; name: string; studentId: string; credits: number; }
 interface PrintPricing { bwCreditsPerPage: number; colorCreditsPerPage: number; maxCopiesPerJob: number; }
+interface PrinterAlert {
+  id: number;
+  type: "NO_PAPER" | "PAPER_JAM" | "WRONG_PAPER_SIZE" | "PRINTER_OFFLINE" | "COVER_OPEN" | "INK_EMPTY";
+  message: string;
+  created_at: string;
+}
 
 type Step = "choice" | "rfid" | "qr" | "confirm" | "guest-deposit" | "printing" | "success" | "error";
 type PaperSize = "A4" | "Letter" | "Long";
@@ -122,6 +128,10 @@ export default function PrintScreen({ onBack, theme, onToggleTheme }: Props) {
   const [jamShortfall, setJamShortfall] = useState<number | null>(null);
   const [creditAlertOpen, setCreditAlertOpen] = useState(false);
   const [creditAlertMessage, setCreditAlertMessage] = useState("");
+  const [paperLoadConfirmOpen, setPaperLoadConfirmOpen] = useState(false);
+  const [pendingPaperGuest, setPendingPaperGuest] = useState(false);
+  const [printerAlert, setPrinterAlert] = useState<PrinterAlert | null>(null);
+  const [printerUnavailableMessage, setPrinterUnavailableMessage] = useState("");
   const cancelRequestedRef = useRef(false);
 
   // Kiosk controls: { feature: message } for every part the admin switched off
@@ -130,8 +140,8 @@ export default function PrintScreen({ onBack, theme, onToggleTheme }: Props) {
   const printerAutoDisabled = off.print === "Printing is temporarily unavailable.";
   const depositOff = "deposit" in off;
   const jamActive = "jam" in off;
-  const rfidBlocked = printOff || "rfid" in off;
-  const rfidReason = off.print || off.rfid || "Temporarily unavailable.";
+  const rfidBlocked = printOff || !!printerUnavailableMessage || "rfid" in off;
+  const rfidReason = printerUnavailableMessage || off.print || off.rfid || "Temporarily unavailable.";
   const [guestCredits, setGuestCredits] = useState(0);
 
   const refreshGuestCredits = async () => {
@@ -164,6 +174,26 @@ export default function PrintScreen({ onBack, theme, onToggleTheme }: Props) {
       if (active) setPricingLoading(false);
     });
     return () => { active = false; };
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    const checkPrinterStatus = async () => {
+      try {
+        const response = await fetch(`${API}/api/print/status`);
+        if (!response.ok) throw new Error(`Printer status request failed (${response.status}).`);
+        const status = await response.json();
+        if (active) setPrinterUnavailableMessage(status.printingAvailable ? "" : status.reason ?? "Printing temporarily unavailable.");
+      } catch {
+        if (active) setPrinterUnavailableMessage("");
+      }
+    };
+    void checkPrinterStatus();
+    const interval = setInterval(() => void checkPrinterStatus(), 2000);
+    return () => {
+      active = false;
+      clearInterval(interval);
+    };
   }, []);
 
   useEffect(() => {
@@ -361,12 +391,12 @@ export default function PrintScreen({ onBack, theme, onToggleTheme }: Props) {
 
   // A jam only blocks earning more credits; it must not block an affordable print.
   const guestCanCover = guestCredits >= creditCost && creditCost > 0;
-  const guestBlocked = printOff;
-  const guestReason = printOff
+  const guestBlocked = printOff || !!printerUnavailableMessage;
+  const guestReason = printerUnavailableMessage || (printOff
     ? (off.print || "Temporarily unavailable.")
     : depositOff
       ? (off.deposit || "Temporarily unavailable.")
-      : (guestCredits > 0 ? `You have ${guestCredits} credits; this job needs ${creditCost}.` : "");
+      : (guestCredits > 0 ? `You have ${guestCredits} credits; this job needs ${creditCost}.` : ""));
 
   const startGuestDeposit = async () => {
     autoPrintFiredRef.current = false;
@@ -399,28 +429,56 @@ export default function PrintScreen({ onBack, theme, onToggleTheme }: Props) {
       try {
         const r = await fetch(`${API}/api/print/job/${jobId}`);
         const j = await r.json();
-        if (j.state === "done") return finish();
+        if (j.state === "done") {
+          setPrinterAlert(null);
+          setInvoice((current: any) => current ? {
+            ...current,
+            creditsCharged: j.creditsCharged ?? current.creditsCharged,
+            chargeFailed: j.chargeFailed ?? false,
+          } : current);
+          await refreshGuestCredits();
+          if (user?.rfid && user.rfid !== "GUEST") {
+            try {
+              const balanceResponse = await fetch(`${API}/api/user/${encodeURIComponent(user.rfid)}`);
+              if (balanceResponse.ok) setUser(await balanceResponse.json());
+            } catch {}
+          }
+          return finish();
+        }
         if (j.state === "cancelled") {
+          setPrinterAlert(null);
           setPrintCancelled(true);
-          setErrorMsg("The print did not finish and was cancelled. Credits were refunded for card users. Check the paper size, then start Print again. Guests: please ask staff.");
+          setErrorMsg("The print did not finish and was cancelled. No credits were deducted. Check the paper size, then start Print again.");
           setStep("error");
           return;
         }
         if (j.state === "failed") {
+          setPrinterAlert(null);
           setPrintCancelled(true);
-          setErrorMsg("The printer could not confirm that the job finished. Credits were refunded. Please check with staff before trying again.");
+          setErrorMsg("The printer could not confirm that the job finished. No credits were deducted. Please check with staff before trying again.");
           setStep("error");
           return;
         }
-        if (j.state === "attention") setPrintHint(j.reason + " Check that the paper size selected matches the paper loaded in the printer.");
-        else if (Date.now() - started > 20000) setPrintHint("Taking longer than usual. Check that the paper size selected matches the paper loaded in the printer, or ask staff.");
-        else setPrintHint("");
+        if (j.state === "attention" && j.alert) {
+          setPrinterAlert(j.alert as PrinterAlert);
+          setPrintHint("");
+        } else {
+          setPrinterAlert(null);
+          if (j.state === "attention") setPrintHint(j.reason + " Check that the paper size selected matches the paper loaded in the printer.");
+          else if (Date.now() - started > 20000) setPrintHint("Taking longer than usual. Check that the paper size selected matches the paper loaded in the printer, or ask staff.");
+          else setPrintHint("");
+        }
       } catch {}
       if (Date.now() - started > 6 * 60 * 1000) return finish();   // safety stop
     }
   };
 
-  const handlePrint = async (isGuestPrint = user?.rfid === "GUEST") => {
+  const handlePrint = async (isGuestPrint = user?.rfid === "GUEST", paperConfirmed = false) => {
+    if (!paperConfirmed) {
+      setPendingPaperGuest(isGuestPrint);
+      setPaperLoadConfirmOpen(true);
+      return;
+    }
        if (!sessionId || printingRef.current) return;   // ignore a second tap while one print is running
     printingRef.current = true;
     setStep("printing");
@@ -449,7 +507,8 @@ export default function PrintScreen({ onBack, theme, onToggleTheme }: Props) {
         setPrintJobId(data.jobId ?? null);
         refreshGuestCredits();
         setInvoice({
-          creditsCharged: data.creditsCharged ?? creditCost,
+          creditsCharged: data.creditsCharged ?? 0,
+          creditsPending: data.creditsPending ?? creditCost,
           pagesPrinted: data.pagesPrinted ?? selectedPageCount,
           colorMode: data.colorMode ?? colorMode,
           paperSize: normalizePaperSize(data.paperSize ?? paperSize),
@@ -466,6 +525,9 @@ export default function PrintScreen({ onBack, theme, onToggleTheme }: Props) {
         } else if (isGuestPrint) {
           setCreditAlertMessage(data.error ?? "Not enough credits.");
           setCreditAlertOpen(true);
+        } else if (data.errorCode === "PRINTER_ALERT_OPEN") {
+          setErrorMsg(data.error ?? "Printing temporarily unavailable. Staff are checking the printer.");
+          setStep("error");
         } else {
           setErrorMsg(data.error ?? "Not enough credits.");
           setStep("error");
@@ -541,6 +603,46 @@ export default function PrintScreen({ onBack, theme, onToggleTheme }: Props) {
   const cancelGuestDeposit = async () => {
     await fetch(`${API}/api/deposit/guest-stop`, { method: "POST" });
     setStep("confirm");
+  };
+
+  const handlePrinterAlertAction = async (action: "retry" | "change" | "cancel") => {
+    if (!printJobId) return;
+    setErrorMsg("");
+    try {
+      const response = action === "retry"
+        ? await fetch(`${API}/api/print/retry/${encodeURIComponent(printJobId)}`, { method: "POST" })
+        : await fetch(`${API}/api/print/cancel/${encodeURIComponent(printJobId)}`, action === "change"
+          ? {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ keepFile: true }),
+            }
+          : { method: "POST" });
+      const data = await response.json();
+      if (!response.ok || !data.success) {
+        setErrorMsg(data.error ?? "Could not update the printer job.");
+        if (action === "cancel") setCancelConfirmOpen(false);
+        return;
+      }
+
+      setPrinterAlert(null);
+      if (action === "retry") return;
+      cancelRequestedRef.current = true;
+      setPrintJobId(null);
+      await refreshGuestCredits();
+      if (action === "change") {
+        setStep("confirm");
+        setPaperSizeMenuOpen(true);
+        return;
+      }
+      setCancelAlreadyFinished(false);
+      setCancelRefund(data.refunded ?? 0);
+      setPrintCancelled(true);
+      setInvoice(null);
+      setStep("success");
+    } catch {
+      setErrorMsg("Could not reach the printer service.");
+    }
   };
 
   return (
@@ -867,7 +969,7 @@ export default function PrintScreen({ onBack, theme, onToggleTheme }: Props) {
 
               {(rfidBlocked || guestBlocked) && (
                 <div style={{ fontSize: 14, lineHeight: 1.45, color: "var(--kiosk-accent-text)", background: "var(--kiosk-warning-bg)", border: "1px solid var(--kiosk-warning-border)", borderRadius: 6, padding: "10px 12px" }}>
-                  {printerAutoDisabled
+                  {printerAutoDisabled || printerUnavailableMessage
                     ? <strong>Printing is temporarily unavailable.</strong>
                     : <>
                         {rfidBlocked && <div><strong>RFID &amp; PIN:</strong> {rfidReason}</div>}
@@ -894,7 +996,7 @@ export default function PrintScreen({ onBack, theme, onToggleTheme }: Props) {
                   disabled={!rangeIsValid || rfidBlocked || !printPricing || pricingLoading || !!pricingError}
                   title={rfidBlocked ? rfidReason : undefined}
                 >
-                  {rfidBlocked ? "RFID & PIN (unavailable)" : "RFID & PIN"}
+                  {printerUnavailableMessage ? "Printing temporarily unavailable" : rfidBlocked ? "RFID & PIN (unavailable)" : "RFID & PIN"}
                 </button>
                 <button
                   onClick={() => void handleGuestChoice()}
@@ -906,7 +1008,7 @@ export default function PrintScreen({ onBack, theme, onToggleTheme }: Props) {
                   disabled={!rangeIsValid || guestBlocked || !printPricing || pricingLoading || !!pricingError}
                   title={guestBlocked ? guestReason : depositOff && !guestCanCover ? off.deposit : undefined}
                 >
-                  {guestBlocked ? "Non-RFID (unavailable)" : "Non-RFID (Bottles)"}
+                  {printerUnavailableMessage ? "Printing temporarily unavailable" : guestBlocked ? "Non-RFID (unavailable)" : "Non-RFID (Bottles)"}
                 </button>
               </div>
             </div>
@@ -1014,6 +1116,8 @@ export default function PrintScreen({ onBack, theme, onToggleTheme }: Props) {
               {printCancelled
                 ? cancelAlreadyFinished
                   ? "This print already finished, so no refund is needed."
+                  : cancelRefund <= 0
+                    ? "The print was stopped before completion, so no credits were deducted."
                   : isGuestPath
                     ? `${cancelRefund} credits have been added back to your guest credits`
                     : `${cancelRefund} credits have been refunded to your account`
@@ -1025,7 +1129,10 @@ export default function PrintScreen({ onBack, theme, onToggleTheme }: Props) {
                   <div>Pages printed</div><div style={{ fontWeight: 700 }}>{invoice.pagesPrinted}</div>
                 </div>
                 <div style={{ display: "flex", justifyContent: "space-between" }}>
-                  <div>Credits charged</div><div style={{ fontWeight: 700, color: "var(--kiosk-danger-text)" }}>-{invoice.creditsCharged}</div>
+                  <div>Credits charged</div>
+                  <div style={{ fontWeight: 700, color: "var(--kiosk-danger-text)" }}>
+                    {invoice.chargeFailed ? "Payment issue — staff notified" : `-${invoice.creditsCharged}`}
+                  </div>
                 </div>
               </div>
             )}
@@ -1079,6 +1186,54 @@ export default function PrintScreen({ onBack, theme, onToggleTheme }: Props) {
           </div>
         )}
       </div>
+
+      {paperLoadConfirmOpen && (
+        <div style={{ position: "fixed", inset: 0, zIndex: 1100, background: "rgba(0,0,0,0.78)", display: "flex", alignItems: "center", justifyContent: "center", padding: 20 }}>
+          <div role="alertdialog" aria-modal="true" style={{ width: "min(620px, 100%)", background: "var(--kiosk-surface)", border: "1px solid var(--kiosk-border-strong)", borderRadius: 16, padding: 28, textAlign: "center", boxSizing: "border-box" }}>
+            <div style={{ fontSize: 24, fontWeight: 800, marginBottom: 12, color: "var(--kiosk-text)" }}>Check the loaded paper</div>
+            <div style={{ fontSize: 20, lineHeight: 1.45, color: "var(--kiosk-text-secondary)", marginBottom: 24 }}>
+              Is <strong style={{ color: "var(--kiosk-accent-text)" }}>{paperSize}</strong> paper loaded in the printer?
+            </div>
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: 12 }}>
+              <button onClick={() => { setPaperLoadConfirmOpen(false); setPaperSizeMenuOpen(true); }} style={{ ...ghostBtn, minHeight: 56, fontSize: 17 }}>Change size</button>
+              <button onClick={() => { setPaperLoadConfirmOpen(false); void handlePrint(pendingPaperGuest, true); }} style={{ ...primaryBtn(true), minHeight: 56, fontSize: 17 }}>Yes, print</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {printerAlert && (
+        <div style={{ position: "fixed", inset: 0, zIndex: 1200, background: "rgba(0,0,0,0.84)", display: "flex", alignItems: "center", justifyContent: "center", padding: 20 }}>
+          <div role="alertdialog" aria-modal="true" style={{ width: "min(760px, 100%)", background: "var(--kiosk-surface)", border: "2px solid var(--kiosk-danger-border)", borderRadius: 18, padding: "clamp(20px, 4vw, 36px)", textAlign: "center", boxSizing: "border-box", color: "var(--kiosk-text)" }}>
+            <div aria-hidden="true" style={{ fontSize: 58, lineHeight: 1, color: "var(--kiosk-danger-text)", marginBottom: 14 }}>
+              {printerAlert.type === "NO_PAPER" ? "▤" : printerAlert.type === "WRONG_PAPER_SIZE" ? "↔" : "⚠"}
+            </div>
+            <h2 style={{ fontSize: "clamp(24px, 3vw, 34px)", margin: "0 0 12px" }}>
+              {printerAlert.type === "NO_PAPER" ? "Out of paper" :
+                printerAlert.type === "WRONG_PAPER_SIZE" ? "Wrong paper size" :
+                  printerAlert.type === "PAPER_JAM" ? "Paper jam" : "Printer needs attention"}
+            </h2>
+            <p style={{ fontSize: "clamp(17px, 2vw, 21px)", lineHeight: 1.45, margin: "0 0 16px", color: "var(--kiosk-text-secondary)" }}>
+              {printerAlert.type === "NO_PAPER"
+                ? "Out of paper. Please wait while our staff refills the printer. Your credits are safe."
+                : printerAlert.type === "WRONG_PAPER_SIZE"
+                  ? `Paper size doesn't match. You selected ${paperSize} but the printer has a different size loaded.`
+                  : printerAlert.type === "PAPER_JAM"
+                    ? "Paper jam. Staff has been notified."
+                    : printerAlert.message}
+            </p>
+            <div style={{ fontSize: 15, color: "var(--kiosk-muted)", marginBottom: 22 }}>
+              Waiting for staff... Staff notified at {new Date(printerAlert.created_at + "Z").toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}.
+            </div>
+            {errorMsg && <div role="alert" style={{ color: "var(--kiosk-danger-text)", fontSize: 15, marginBottom: 14 }}>{errorMsg}</div>}
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", gap: 10 }}>
+              <button onClick={() => void handlePrinterAlertAction("retry")} style={{ ...primaryBtn(true), minHeight: 54, fontSize: 17 }}>Retry</button>
+              <button onClick={() => void handlePrinterAlertAction("change")} style={{ ...ghostBtn, minHeight: 54, fontSize: 17 }}>Change paper size</button>
+              <button onClick={() => void handlePrinterAlertAction("cancel")} style={{ ...dangerPrimaryBtn, minHeight: 54, fontSize: 17 }}>Cancel &amp; refund credits</button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {cancelConfirmOpen && (
         <div style={{ position: "fixed", inset: 0, zIndex: 1000, background: "rgba(0,0,0,0.72)", display: "flex", alignItems: "center", justifyContent: "center", padding: 24 }}>

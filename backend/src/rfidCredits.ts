@@ -149,6 +149,7 @@ export function restoreRfidCredits(
   rfid: string,
   referenceType: string,
   referenceId: string,
+  restoreBalance = true,
 ): { returned: number; expired: number } {
   const today = manilaDate();
   const allocations = db.prepare(`
@@ -175,7 +176,7 @@ export function restoreRfidCredits(
       returned += allocation.credits;
     }
   }
-  if (returned > 0) {
+  if (returned > 0 && restoreBalance) {
     db.prepare("UPDATE users SET credits = credits + ? WHERE rfid = ?").run(returned, rfid);
   }
   return { returned, expired };
