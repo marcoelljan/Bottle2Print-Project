@@ -118,10 +118,119 @@
   --admin-text: var(--kiosk-text);
   --admin-secondary: var(--kiosk-text-secondary);
   --admin-muted: var(--kiosk-muted);
+  --printer-error-bg: #0f172a;
+  --printer-error-border: #64748b;
+  --printer-error-title: #ffffff;
+  --printer-error-body: #e2e8f0;
+  --printer-error-secondary: #cbd5e1;
+  --printer-error-retry-bg: #facc15;
+  --printer-error-retry-text: #111827;
+  --printer-error-cancel-border: #fca5a5;
+  --printer-error-cancel-text: #fca5a5;
   --admin-muted-strong: var(--kiosk-muted-secondary);
   color-scheme: dark;
   background: var(--kiosk-bg);
   color: var(--kiosk-text);
+}
+
+.printer-error-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: clamp(14px, 3vw, 28px);
+  background: rgba(0, 0, 0, 0.88);
+}
+
+.printer-error-modal {
+  width: min(820px, 100%);
+  max-height: 92vh;
+  max-height: 92dvh;
+  overflow: auto;
+  box-sizing: border-box;
+  padding: clamp(22px, 4vw, 38px);
+  border: 2px solid var(--printer-error-border);
+  border-radius: 18px;
+  background: var(--printer-error-bg);
+  color: var(--printer-error-body);
+  text-align: center;
+  text-shadow: none;
+  filter: none;
+}
+
+.printer-error-modal h2 {
+  margin: 0 0 14px;
+  color: var(--printer-error-title);
+  font-size: clamp(28px, 4vw, 32px);
+  font-weight: 800;
+  line-height: 1.15;
+  text-shadow: none;
+}
+
+.printer-error-modal p {
+  margin: 0 0 18px;
+  color: var(--printer-error-body);
+  font-size: clamp(20px, 2.5vw, 22px);
+  line-height: 1.45;
+  text-shadow: none;
+  filter: none;
+}
+
+.printer-error-secondary {
+  margin: 0 0 18px;
+  color: var(--printer-error-secondary);
+  font-size: 16px;
+  line-height: 1.4;
+  text-shadow: none;
+}
+
+.printer-error-actions {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.printer-error-actions button {
+  min-width: 0;
+  min-height: 56px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  font-size: clamp(16px, 1.8vw, 19px);
+  font-weight: 800;
+  line-height: 1.2;
+  cursor: pointer;
+  text-shadow: none;
+}
+
+.printer-error-retry {
+  border: 2px solid var(--printer-error-retry-bg);
+  background: var(--printer-error-retry-bg);
+  color: var(--printer-error-retry-text);
+}
+
+.printer-error-change {
+  border: 2px solid #94a3b8;
+  background: #1e293b;
+  color: var(--printer-error-body);
+}
+
+.printer-error-cancel {
+  border: 2px solid var(--printer-error-cancel-border);
+  background: var(--printer-error-bg);
+  color: var(--printer-error-cancel-text);
+}
+
+.printer-error-actions button:disabled {
+  opacity: 0.7;
+  cursor: wait;
+}
+
+@media (max-width: 700px) {
+  .printer-error-actions {
+    grid-template-columns: 1fr;
+  }
 }
 
 #kiosk-app[data-kiosk-theme="light"] {

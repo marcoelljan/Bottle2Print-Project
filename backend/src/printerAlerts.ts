@@ -26,6 +26,8 @@ export interface PrinterAlert {
 
 export interface PrinterAlertContext {
   jobId: string;
+  sessionId?: string;
+  source?: "cups" | "stall-watchdog";
   userId: string;
   fileName: string;
   paperSize: string;
@@ -38,8 +40,9 @@ export function classifyPrinterProblem(reasonText: string): PrinterAlertType | n
   if (/media-size-mismatch|size mismatch|requested media .* loaded paper|loaded paper .* requested media/.test(reasons)) {
     return "WRONG_PAPER_SIZE";
   }
+  if (/\b(?:media-empty|media-empty-error|media-empty-warning)\b/.test(reasons)) return "NO_PAPER";
+  if (/\bmedia-needed\b/.test(reasons)) return "WRONG_PAPER_SIZE";
   if (/\bmedia-jam\b/.test(reasons)) return "PAPER_JAM";
-  if (/\b(?:media-empty|media-empty-error|media-needed|media-empty-warning)\b/.test(reasons)) return "NO_PAPER";
   if (/\boffline\b|printer-not-connected|connecting-to-device/.test(reasons)) return "PRINTER_OFFLINE";
   if (/\bcover-open\b|door-open/.test(reasons)) return "COVER_OPEN";
   if (/marker-supply-empty|ink.*empty|cartridge.*empty/.test(reasons)) return "INK_EMPTY";
@@ -152,7 +155,7 @@ function sendResolvedNotification(alert: PrinterAlert): void {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       chat_id: chatId,
-      text: `✅ Resolved: printer is ready again\nKiosk: ${alert.kiosk_id}\nAlert: ${alert.type}\nResolved: ${alert.resolved_at} UTC`,
+      text: `Resolved: printer is ready again\nKiosk: ${alert.kiosk_id}\nAlert: ${alert.type}\nResolved: ${alert.resolved_at} UTC`,
     }),
   }).then(async response => {
     if (!response.ok) throw new Error(`Telegram returned HTTP ${response.status}`);
@@ -163,8 +166,10 @@ function sendResolvedNotification(alert: PrinterAlert): void {
 
 export function createPrinterAlert(type: PrinterAlertType, context: PrinterAlertContext): PrinterAlert {
   const existing = db.prepare(`
-    SELECT * FROM printer_alerts WHERE type = ? AND status = 'open' ORDER BY id DESC LIMIT 1
-  `).get(type) as PrinterAlert | undefined;
+    SELECT * FROM printer_alerts
+    WHERE type = ? AND status = 'open' AND job_id = ?
+    ORDER BY id DESC LIMIT 1
+  `).get(type, context.jobId) as PrinterAlert | undefined;
   if (existing) return existing;
 
   const message = alertMessage(type, context);

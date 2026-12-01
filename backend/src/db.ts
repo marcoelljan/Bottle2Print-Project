@@ -118,6 +118,7 @@ db.exec(`
     ('card_expiry_migration_version', ''),
     ('credits_per_peso', '10'),
     ('max_copies_per_job', '10'),
+    ('print_stall_timeout_seconds', '30'),
     ('reward_new_badge_days', '7'),
     ('reward_pricing_migration_version', '');
 `);

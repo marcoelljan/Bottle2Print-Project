@@ -5,10 +5,13 @@
   ATTR charset attributes-charset utf-8
   ATTR naturalLanguage attributes-natural-language en
   ATTR uri job-uri $uri
-  ATTR keyword requested-attributes job-state,job-state-reasons
+  ATTR keyword requested-attributes job-state,job-state-reasons,job-media-sheets-completed,job-impressions-completed,job-media-progress
   GROUP job-attributes-tag
   STATUS successful-ok
   EXPECT job-state
   DISPLAY job-state
   DISPLAY job-state-reasons
+  DISPLAY job-media-sheets-completed
+  DISPLAY job-impressions-completed
+  DISPLAY job-media-progress
 }

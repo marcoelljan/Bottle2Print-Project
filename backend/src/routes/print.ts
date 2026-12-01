@@ -11,7 +11,6 @@ import { getGuestCredits, tryDeductGuestCredits, endGuestSession, addGuestCredit
 import { broadcast } from "../wsHub";
 import { isVerified } from "../pinAuth";
 import { isDisabled, disabledMessage } from "../kioskControls";
-import { sendMail } from "../alerts";
 import { printerReady } from "../sensorHealth";
 import { PDFDocument } from "pdf-lib";
 import { calculatePrintCredits, getMaxCopiesPerJob, getPrintPricing } from "../printPricing";
@@ -31,6 +30,7 @@ import {
   getOpenPrinterAlert,
   getOpenPrinterAlerts,
   resolveAllPrinterAlerts,
+  resolvePrinterAlert,
   resolvePrinterAlertsForJob,
 } from "../printerAlerts";
 
@@ -145,9 +145,9 @@ function logSystem(action: string, details: string) {
   } catch {}
 }
 
-let lastPrinterMail = 0;
 const cancelledJobs = new Set<string>();   // jobs cancelled because they never finished
 const activeCreditClaims = new Set<string>();
+const retryingStalledJobs = new Set<string>();
 const printJobs = new Map<string, {
   rfid: string;
   totalCost: number;
@@ -169,7 +169,46 @@ const printJobs = new Map<string, {
   charged: boolean;
   chargeFailed: boolean;
   colorMode: "bw" | "color";
+  cupsArgs: string[];
+  stalled: boolean;
+  probableMismatch: boolean;
+  autoCancelled?: boolean;
 }>();
+const stalledJobTimers = new Map<string, NodeJS.Timeout>();
+
+function getPrintStallTimeoutMs(): number {
+  const row = db.prepare("SELECT value FROM system_config WHERE key = 'print_stall_timeout_seconds'").get() as
+    { value: string } | undefined;
+  const seconds = Number(row?.value ?? 30);
+  if (!Number.isInteger(seconds) || seconds < 30 || seconds > 35) {
+    logSystem("PRINT_STALL_CONFIG_INVALID", `print_stall_timeout_seconds must be an integer from 30 to 35; using 30 seconds (value=${row?.value ?? "missing"}).`);
+    return 30_000;
+  }
+  return seconds * 1000;
+}
+
+function clearStallRefundTimer(jobId: string): void {
+  const timer = stalledJobTimers.get(jobId);
+  if (timer) clearTimeout(timer);
+  stalledJobTimers.delete(jobId);
+}
+
+function armStallRefundTimer(jobId: string): void {
+  clearStallRefundTimer(jobId);
+  const timeout = setTimeout(() => {
+    const currentJob = printJobs.get(jobId);
+    if (!currentJob || !currentJob.stalled || currentJob.refunded) return;
+    currentJob.autoCancelled = true;
+    const refunded = refundPrintJob(jobId, "Print refunded: no action taken after the paper-size warning");
+    stalledJobTimers.delete(jobId);
+    if (refunded === null) return;
+    if (currentJob.alertId) resolvePrinterAlert(currentJob.alertId, "System Kiosk", refunded);
+    cleanupPrintFiles(jobId);
+    logSystem("PRINT_STALL_AUTO_REFUNDED", `session=${currentJob.sessionId}; job=${jobId}; ${refunded} credits refunded`);
+  }, 60_000);
+  timeout.unref();
+  stalledJobTimers.set(jobId, timeout);
+}
 
 function refundPrintJob(jobId: string, reason: string): number | null {
   const job = printJobs.get(jobId);
@@ -216,9 +255,10 @@ export async function refundTrackedPrintJob(jobId: string, reason: string): Prom
   return refundPrintJob(jobId, reason);
 }
 
-export async function resumeTrackedPrintJob(jobId: string): Promise<{ success: boolean; error?: string }> {
+export async function resumeTrackedPrintJob(jobId: string): Promise<{ success: boolean; error?: string; jobId?: string }> {
   const job = printJobs.get(jobId);
   if (!job || job.refunded || !job.alertId) return { success: false, error: "No held job is available." };
+  if (job.stalled) return { success: false, error: "This canceled job must be resubmitted through the kiosk." };
   if (job.retries >= 1) return { success: false, error: "This job has already been retried once." };
   try {
     const [printerReasons, jobState] = await Promise.all([
@@ -247,6 +287,61 @@ export async function resumeTrackedPrintJob(jobId: string): Promise<{ success: b
   }
 }
 
+async function retryStalledPrintJob(jobId: string): Promise<{ success: boolean; error?: string; jobId?: string }> {
+  const job = printJobs.get(jobId);
+  if (!job || job.refunded || !job.stalled) return { success: false, error: "No stalled print is available to retry." };
+  if (job.retries >= 1) return { success: false, error: "This job has already been retried once." };
+  if (retryingStalledJobs.has(jobId)) return { success: false, error: "A retry is already being submitted." };
+  retryingStalledJobs.add(jobId);
+  clearStallRefundTimer(jobId);
+  let retrySubmitted = false;
+
+  try {
+    const readiness = await printerReady();
+    if (!readiness.ok) return { success: false, error: `Printer is not ready yet. ${readiness.reason}` };
+    const { stdout } = await new Promise<{ stdout: string }>((resolve, reject) => {
+      execFile("lp", job.cupsArgs, { timeout: 120000 }, (error, output, stderr) => {
+        if (error) return reject(new Error(String(stderr || error.message)));
+        resolve({ stdout: String(output) });
+      });
+    });
+    const newJobId = (stdout.match(/request id is (\S+)/) ?? [])[1];
+    if (!newJobId || !/^[A-Za-z0-9_.-]+$/.test(newJobId)) {
+      return { success: false, error: "CUPS accepted the retry but did not return a usable job ID. Check the printer before trying again." };
+    }
+
+    try {
+      db.prepare(`UPDATE ${job.logTable} SET job_id = ?, status = 'queued', refunded_at = NULL WHERE id = ?`)
+        .run(newJobId, job.logId);
+    } catch (error) {
+      execFile("cancel", [newJobId], cancelError => {
+        if (cancelError) logSystem("PRINT_RETRY_CANCEL_FAILED", `Could not cancel untracked retry ${newJobId}: ${cancelError.message}`);
+      });
+      throw error;
+    }
+
+    clearStallRefundTimer(jobId);
+    cancelledJobs.add(jobId);
+    printJobs.delete(jobId);
+    if (job.alertId) resolvePrinterAlert(job.alertId, "Kiosk Retry");
+    job.stalled = false;
+    job.probableMismatch = false;
+    job.alertId = null;
+    job.retries += 1;
+    printJobs.set(newJobId, job);
+    cancelledJobs.delete(newJobId);
+    retrySubmitted = true;
+    logSystem("PRINT_STALL_RETRIED", `session=${job.sessionId}; previous_job=${jobId}; new_job=${newJobId}; paper=${job.paperSize}`);
+    watchJob(newJobId);
+    return { success: true, jobId: newJobId };
+  } catch (error) {
+    return { success: false, error: error instanceof Error ? error.message : "Could not resubmit the print job." };
+  } finally {
+    retryingStalledJobs.delete(jobId);
+    if (!retrySubmitted && job.stalled && !job.refunded) armStallRefundTimer(jobId);
+  }
+}
+
 router.post("/api/print/cancel/:jobId", (req, res) => {
   const jobId = req.params.jobId;
   const keepFile = req.body?.keepFile === true;
@@ -254,6 +349,16 @@ router.post("/api/print/cancel/:jobId", (req, res) => {
 
   const job = printJobs.get(jobId);
   if (!job || job.refunded) return res.status(409).json({ error: "Job already finished" });
+
+  if (job.stalled) {
+    clearStallRefundTimer(jobId);
+    const refunded = refundPrintJob(jobId, "Print refunded: cancelled by user");
+    if (refunded === null) return res.status(409).json({ error: "Job already finished" });
+    if (job.alertId) resolvePrinterAlert(job.alertId, "Kiosk User", refunded);
+    logSystem("PRINT_CANCELLED", `session=${job.sessionId}; job=${jobId}; ${refunded} credits refunded`);
+    if (!keepFile) cleanupPrintFiles(jobId);
+    return res.json({ success: true, refunded });
+  }
 
   execFile("lpstat", ["-W", "not-completed", "-o", PRINTER_NAME], { timeout: 5000 }, (statError, out) => {
     const queued = String(out || "").split("\n").some(line => line.startsWith(jobId + " "));
@@ -279,9 +384,12 @@ router.post("/api/print/cancel/:jobId", (req, res) => {
 });
 
 router.post("/api/print/retry/:jobId", async (req, res) => {
-  const result = await resumeTrackedPrintJob(req.params.jobId);
+  const job = printJobs.get(req.params.jobId);
+  const result = job?.stalled
+    ? await retryStalledPrintJob(req.params.jobId)
+    : await resumeTrackedPrintJob(req.params.jobId);
   if (!result.success) return res.status(409).json({ error: result.error });
-  res.json({ success: true });
+  res.json({ success: true, jobId: result.jobId });
 });
 
 router.get("/api/print/pricing", (_req, res) => {
@@ -366,6 +474,7 @@ function containsCupsJob(output: string, jobId: string): boolean {
 function getCupsJobState(jobId: string): Promise<{
   state: "pending" | "processing" | "held" | "completed" | "canceled" | "aborted" | "unknown";
   reasons: string;
+  progress: { sheets: number | null; impressions: number | null; media: number | null };
 }> {
   const cupsJobNumber = jobId.match(/-(\d+)$/)?.[1];
   if (!cupsJobNumber) return Promise.reject(new Error("CUPS returned an invalid job id."));
@@ -380,10 +489,19 @@ function getCupsJobState(jobId: string): Promise<{
       const rawState = (stateMatch?.[1] ?? stateMatch?.[2] ?? CUPS_JOB_STATE_BY_ENUM[stateCode] ?? "").toLowerCase();
       const state = rawState === "pending-held" || rawState === "processing-stopped" ? "held" : rawState;
       const reasons = output.match(/job-state-reasons\s+\(keyword\)\s*=\s*(.*)/i)?.[1]?.trim() ?? "";
+      const readProgress = (name: string) => {
+        const value = output.match(new RegExp(`${name}\\s+\\(integer\\)\\s*=\\s*(\\d+)`, "i"))?.[1];
+        return value === undefined ? null : Number(value);
+      };
       resolve({
         state: state === "pending" || state === "processing" || state === "held" ||
           state === "completed" || state === "canceled" || state === "aborted" ? state : "unknown",
         reasons,
+        progress: {
+          sheets: readProgress("job-media-sheets-completed"),
+          impressions: readProgress("job-impressions-completed"),
+          media: readProgress("job-media-progress"),
+        },
       });
     });
   });
@@ -416,6 +534,14 @@ const printerRecoveryTimer = setInterval(async () => {
       ) reasons.push(state.reasons);
     }
     if (reasons.some(reason => classifyPrinterProblem(reason))) return;
+    if (openAlerts.some(alert => {
+      if (alert.job_id && printJobs.get(alert.job_id)?.stalled) return true;
+      try {
+        return JSON.parse(alert.metadata).source === "stall-watchdog";
+      } catch {
+        return false;
+      }
+    })) return;
     await new Promise<void>((resolve, reject) => {
       execFile("cupsenable", [PRINTER_NAME], error => error ? reject(error) : resolve());
     });
@@ -458,8 +584,12 @@ function refundUnconfirmedJob(jobId: string, reason: string) {
   );
 }
 
-function watchJob(jobId: string, limitMs: number, onStuck: () => void) {
+function watchJob(jobId: string) {
   const started = Date.now();
+  const stallTimeoutMs = getPrintStallTimeoutMs();
+  let lastProgressAt = started;
+  let lastState: string | null = null;
+  let lastProgress = { sheets: -1, impressions: -1, media: -1 };
   let queueCheckFailureLogged = false;
   let missingFromQueueChecks = 0;
   let checkInProgress = false;
@@ -480,11 +610,21 @@ function watchJob(jobId: string, limitMs: number, onStuck: () => void) {
       if (printJobs.get(jobId)?.isGuest) touchGuest();
       Promise.all([getCupsJobState(jobId), getCupsPrinterReasons()]).then(([jobState, printerReasons]) => {
         const job = printJobs.get(jobId);
+        if (!job || job.refunded || job.stalled) {
+          clearInterval(timer);
+          return;
+        }
         const problem = classifyPrinterProblem(`${printerReasons} ${jobState.reasons}`);
         if (problem && job && !job.refunded && jobState.state !== "completed") {
+          if (problem === "WRONG_PAPER_SIZE") {
+            enterPaperMismatch(jobId, timer, "CUPS reported a media-size mismatch.", "cups");
+            return;
+          }
           const previousAlert = getOpenPrinterAlert(jobId);
           const alert = previousAlert ?? createPrinterAlert(problem, {
             jobId,
+            sessionId: job.sessionId,
+            source: "cups",
             userId: job.isGuest ? `guest:${job.sessionId}` : job.rfid,
             fileName: job.fileName,
             paperSize: job.paperSize,
@@ -526,12 +666,21 @@ function watchJob(jobId: string, limitMs: number, onStuck: () => void) {
           }
         } else {
           missingFromQueueChecks = 0;
-          if (Date.now() - started > limitMs) {
-            clearInterval(timer);
-            execFile("cancel", [jobId], () => {
-              const stuckJob = printJobs.get(jobId);
-              if (stuckJob && !stuckJob.refunded) onStuck();
-            });
+          const progressIncreased =
+            (jobState.progress.sheets !== null && jobState.progress.sheets > lastProgress.sheets) ||
+            (jobState.progress.impressions !== null && jobState.progress.impressions > lastProgress.impressions) ||
+            (jobState.progress.media !== null && jobState.progress.media > lastProgress.media);
+          const enteredProcessing = jobState.state === "processing" && lastState !== "processing";
+          if (enteredProcessing || progressIncreased) lastProgressAt = Date.now();
+          lastProgress = {
+            sheets: jobState.progress.sheets ?? lastProgress.sheets,
+            impressions: jobState.progress.impressions ?? lastProgress.impressions,
+            media: jobState.progress.media ?? lastProgress.media,
+          };
+          lastState = jobState.state;
+
+          if (Date.now() - lastProgressAt >= stallTimeoutMs) {
+            enterPaperMismatch(jobId, timer, "No CUPS printing progress was reported before the stall timeout.");
           }
         }
       }).catch(error => {
@@ -546,12 +695,85 @@ function watchJob(jobId: string, limitMs: number, onStuck: () => void) {
   }, 2000);
 }
 
+function enterPaperMismatch(
+  jobId: string,
+  watcher: NodeJS.Timeout,
+  reason: string,
+  source: "cups" | "stall-watchdog" = "stall-watchdog",
+): void {
+  clearInterval(watcher);
+  const job = printJobs.get(jobId);
+  if (!job || job.refunded || job.stalled) return;
+
+  const recordMismatch = () => {
+    job.stalled = true;
+    job.probableMismatch = source === "stall-watchdog";
+    cancelledJobs.add(jobId);
+    const alert = getOpenPrinterAlert(jobId) ?? createPrinterAlert("WRONG_PAPER_SIZE", {
+      jobId,
+      sessionId: job.sessionId,
+      source,
+      userId: job.isGuest ? `guest:${job.sessionId}` : job.rfid,
+      fileName: job.fileName,
+      paperSize: job.paperSize,
+      pages: job.pages,
+      copies: job.copies,
+    });
+    if (alert.job_id === jobId) job.alertId = alert.id;
+    logSystem("PRINT_STALL_DETECTED", `session=${job.sessionId}; job=${jobId}; paper=${job.paperSize}; reason=${reason}`);
+    armStallRefundTimer(jobId);
+  };
+
+  execFile("cancel", [jobId], cancelError => {
+    if (!cancelError) {
+      recordMismatch();
+      return;
+    }
+
+    logSystem("PRINT_STALL_CANCEL_FAILED", `Could not cancel job ${jobId}: ${cancelError.message}; checking completion and disabling the queue as a safety hold.`);
+    void getCupsJobState(jobId).then(jobState => {
+      if (jobState.state === "completed") {
+        markPrintJobCompleted(jobId);
+        cleanupPrintFiles(jobId);
+        return;
+      }
+      execFile("cupsdisable", ["-r", "Bottle2Print paper-size check", PRINTER_NAME], disableError => {
+        if (disableError) logSystem("PRINTER_QUEUE_HOLD_FAILED", `Could not hold queue after a stalled job: ${disableError.message}`);
+      });
+      recordMismatch();
+    }).catch(error => {
+      logSystem("PRINT_STALL_STATE_CHECK_FAILED", `Could not confirm job ${jobId} after cancel failed: ${String(error)}`);
+      execFile("cupsdisable", ["-r", "Bottle2Print paper-size check", PRINTER_NAME], disableError => {
+        if (disableError) logSystem("PRINTER_QUEUE_HOLD_FAILED", `Could not hold queue after a stalled job: ${disableError.message}`);
+      });
+      recordMismatch();
+    });
+  });
+}
+
 router.get("/api/print/job/:jobId", (req, res) => {
   const jobId = req.params.jobId;
   if (!/^[A-Za-z0-9_.-]+$/.test(jobId)) return res.status(400).json({ error: "Invalid job." });
   const trackedJob = printJobs.get(jobId);
   if (trackedJob?.refunded) {
-    return res.json({ state: cancelledJobs.has(jobId) ? "cancelled" : "failed", creditsRefunded: true });
+    return res.json({
+      state: cancelledJobs.has(jobId) ? "cancelled" : "failed",
+      creditsRefunded: true,
+      autoCancelled: trackedJob.autoCancelled ?? false,
+    });
+  }
+  if (trackedJob?.stalled) {
+    const alert = getOpenPrinterAlert(jobId);
+    if (alert) {
+      return res.json({
+        state: "attention",
+        reason: alert.message,
+        alert,
+        probableMismatch: trackedJob.probableMismatch,
+        paperSize: trackedJob.paperSize,
+        sessionId: trackedJob.sessionId,
+      });
+    }
   }
   if (trackedJob) {
     const log = db.prepare(`SELECT status, credits_charged FROM ${trackedJob.logTable} WHERE id = ?`).get(trackedJob.logId) as
@@ -810,7 +1032,7 @@ router.post("/api/print/qr-confirm/:sessionId", async (req, res) => {
   );
   if (activePrinterAlert) {
     return res.status(503).json({
-      error: "Printing temporarily unavailable. Staff are checking the printer.",
+      error: "Printing is temporarily unavailable while the printer needs attention. No credits have been deducted.",
       errorCode: "PRINTER_ALERT_OPEN",
       alert: activePrinterAlert,
     });
@@ -941,12 +1163,15 @@ router.post("/api/print/qr-confirm/:sessionId", async (req, res) => {
   } catch (error) {
     releasePrintClaim();
     console.error("Could not check printer readiness:", error);
-    return res.status(503).json({ error: "Could not check printer readiness. Please ask staff." });
+    return res.status(503).json({ error: "Could not check printer readiness. No credits have been deducted; check the printer connection and try again." });
   }
   if (!printer.ok) {
-    releasePrintClaim();
-    logSystem("PRINTER_NOT_READY", `${printer.reason} (${isGuest ? "Guest" : "RFID " + rfid})`);
-    return res.status(503).json({ error: "Printer not ready: " + printer.reason + " Please ask staff. You have not been charged." });
+    const reportablePaperFault = /media-empty|media-needed|media-jam/i.test(printer.reason ?? "");
+    if (!reportablePaperFault) {
+      releasePrintClaim();
+      logSystem("PRINTER_NOT_READY", `${printer.reason} (${isGuest ? "Guest" : "RFID " + rfid})`);
+      return res.status(503).json({ error: "Printer not ready: " + printer.reason + " No credits were deducted." });
+    }
   }
 
   const cupsColorFlag = colorMode === "color" ? "RGB" : "Gray";
@@ -1021,7 +1246,7 @@ router.post("/api/print/qr-confirm/:sessionId", async (req, res) => {
       if (!isGuest) restoreRfidCredits(db, rfid, "print", String(logId), false);
       releasePrintClaim();
       console.error("Could not save accepted print job:", saveError);
-      return res.status(500).json({ error: "Could not record the print job. Please ask staff; the queued job was cancelled." });
+      return res.status(500).json({ error: "Could not record the print job. The queued job was cancelled and no credits were deducted." });
     }
 
     if (!jobId || !/^[A-Za-z0-9_.-]+$/.test(jobId)) {
@@ -1038,27 +1263,16 @@ router.post("/api/print/qr-confirm/:sessionId", async (req, res) => {
       deleteSession(sessionId);
       if (!isGuest) restoreRfidCredits(db, rfid, "print", String(logId), false);
       releasePrintClaim();
-      return res.status(502).json({ error: "CUPS accepted the job, but the kiosk could not track its status. No credits were charged; please ask staff to verify the printer." });
+      return res.status(502).json({ error: "CUPS accepted the job, but the kiosk could not track its status. No credits were charged; verify the printer before trying again." });
     } else if (/^[A-Za-z0-9_.-]+$/.test(jobId)) {
       printJobs.set(jobId, {
         rfid, totalCost, isGuest, refunded: false, logTable, logId,
         pages: selectedPages.length, copies, fileName: fileName ?? path.basename(safePdfPath),
         paperSize, pdfPath: safePdfPath, filePath: filePath ?? null, sessionId, alertId: null, retries: 0,
         deferredCharge: true, creditClaimKey, charged: false, chargeFailed: false, colorMode,
+        cupsArgs: lpArgs, stalled: false, probableMismatch: false,
       });
-      watchJob(jobId, 120000, () => {
-        cancelledJobs.add(jobId);
-        const refunded = refundPrintJob(jobId, "Print refunded: the job did not finish");
-        if (refunded === null) return;
-        try {
-          db.prepare("INSERT INTO activity_logs (admin_user, action, details) VALUES (?, ?, ?)")
-            .run("System Kiosk", "PRINT_REFUND", `${isGuest ? "Guest" : "RFID " + rfid}: job ${jobId} stuck and cancelled; ${refunded > 0 ? `${refunded} credits refunded` : "no credits deducted; pending charge released"}`);
-        } catch {}
-        if (Date.now() - lastPrinterMail > 60 * 60 * 1000) {
-          lastPrinterMail = Date.now();
-          sendMail("Printer problem", "A print job was stuck and cancelled. Please check the printer for paper, ink or a jam.");
-        }
-      });
+      watchJob(jobId);
       releasePrintSession(sessionId);
     }
     res.json({
