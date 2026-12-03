@@ -379,19 +379,13 @@ async function checkPrinterHardware(recoverStopped = false): Promise<PrinterHard
   }
 
   const allStatus = `${state.printerStatusOutput}\n${state.acceptingOutput}`;
-  const reasonsOutput = state.detailsOutput
-    .split(/\r?\n/)
-    .filter(line => /(?:Alerts|printer-state-reasons):/i.test(line))
-    .map(line => line.replace(/^.*?(?:Alerts|printer-state-reasons):/i, ""))
-    .join(" ");
+  const reasonsOutput = state.detailsOutput;
   const reasons = reasonsOutput.toLowerCase().split(/[\s,]+/)
-    .filter(reason => reason && !/(?:-warning|-report)$/.test(reason));
+    .filter(reason => reason && (!/(?:-warning|-report)$/.test(reason) || reason === "media-empty-warning"));
   const notAccepting = /not accepting requests/i.test(state.acceptingOutput);
   const accepting = /accepting requests/i.test(state.acceptingOutput) && !notAccepting;
   const queueStopped = isStoppedQueue(allStatus);
-  const mediaFault = reasons.some(reason =>
-    ["media-empty", "media-empty-error", "media-needed", "media-jam", "marker-supply-empty", "door-open"].includes(reason),
-  );
+  const mediaFault = /(?:media-empty(?:-error|-warning)?|media-needed|media-jam|marker-supply-empty|door-open)/i.test(reasonsOutput);
   const deviceUri = state.deviceOutput.match(/device for [^:]+:\s*(\S+)/i)?.[1] ?? "";
   let lsusbOutput = "";
   if (/^usb:/i.test(deviceUri)) {

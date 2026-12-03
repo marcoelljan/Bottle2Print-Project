@@ -611,6 +611,24 @@ export default function PrintScreen({ onBack, theme, onToggleTheme }: Props) {
         }),
       });
       const data = await res.json();
+      if (data.errorCode === "PAPER_FAULT" && data.alert) {
+        const alert = data.alert as PrinterAlert;
+        console.info("[printer-alert] modal transition", {
+          from: printerAlertRef.current?.type ?? null,
+          to: alert.type,
+          source: "cups-pre-submit-no-paper",
+          sessionId,
+        });
+        printerAlertRef.current = alert;
+        seenPrinterAlertKeysRef.current.clear();
+        seenPrinterAlertKeysRef.current.add(`${sessionId}:pre-submit:${alert.type}`);
+        setPrinterAlert(alert);
+        setPrinterAlertProbableMismatch(false);
+        setStep("confirm");
+        printingRef.current = false;
+        printActionPendingRef.current = false;
+        return;
+      }
       if (res.status === 409 && data.pricing) {
         setPrintPricing(data.pricing);
         setPricingNotice(data.error ?? "Print pricing changed. Review the updated total.");

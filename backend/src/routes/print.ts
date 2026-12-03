@@ -887,7 +887,10 @@ function getCupsPrinterReasons(): Promise<string> {
     execFile("lpstat", ["-l", "-p", PRINTER_NAME], { timeout: 5000 }, (error, output) => {
       if (error) return reject(error);
       const text = String(output || "");
-      resolve((text.match(/^\s*(?:State|Alerts|printer-state-reasons):\s*(.+)$/gim) ?? []).join("; ").toLowerCase());
+      // lpstat differs by CUPS version: reasons may appear after "Alerts:",
+      // "printer-state-reasons:", "printer-state-reasons=", or as a bare alert line.
+      // Return the full raw output so the classifier can detect every supported form.
+      resolve(text.toLowerCase());
     });
   });
 }
@@ -1660,11 +1663,28 @@ router.post("/api/print/qr-confirm/:sessionId", async (req, res) => {
     return res.status(503).json({ error: "Could not check printer readiness. No credits have been deducted; check the printer connection and try again." });
   }
   if (!printer.ok) {
-    const reportablePaperFault = /media-empty(?:-error)?|media-needed|media-jam/i.test(printer.reason ?? "");
-    if (!reportablePaperFault) {
+    const printerReason = printer.reason ?? "";
+    const reportableNoPaper = /media-empty(?:-error|-warning)?/i.test(printerReason);
+    const reportableSizeOrJam = /media-needed|media-jam/i.test(printerReason);
+    if (reportableNoPaper) {
       releasePrintClaim();
-      logSystem("PRINTER_NOT_READY", `${printer.reason} (${isGuest ? "Guest" : "RFID " + rfid})`);
-      return res.status(503).json({ error: "Printer not ready: " + printer.reason + " No credits were deducted." });
+      logSystem("PRINT_BLOCKED_NO_PAPER", `session=${sessionId}; paper=${paperSize}; reason=${printerReason}; no CUPS submission or credit hold`);
+      return res.status(409).json({
+        error: `The printer has no paper. Load your own paper (${paperSize}), then tap Retry. No credits were deducted.`,
+        errorCode: "PAPER_FAULT",
+        alert: {
+          id: -1,
+          type: "NO_PAPER",
+          message: `The printer has no paper. Please load your own paper (${paperSize}) into the tray, then tap Retry. Your credits are safe.`,
+          created_at: new Date().toISOString(),
+          job_id: null,
+        },
+      });
+    }
+    if (!reportableSizeOrJam) {
+      releasePrintClaim();
+      logSystem("PRINTER_NOT_READY", `${printerReason} (${isGuest ? "Guest" : "RFID " + rfid})`);
+      return res.status(503).json({ error: "Printer not ready: " + printerReason + " No credits were deducted." });
     }
   }
 
