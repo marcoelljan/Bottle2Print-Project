@@ -60,7 +60,7 @@ export default function PrinterErrorModal({
               : "Printer needs ink";
 
   const message = probableMismatch
-    ? `The loaded paper may not match the selected size (${paperSize}). Please load ${paperSize} paper, or change the paper size, then try again. Your credits are safe.`
+    ? `Printing is taking too long. Check that paper is loaded and matches the selected size (${paperSize}). Your credits are safe.`
     : type === "NO_PAPER"
       ? "The printer has no paper. Please load your own paper into the tray, then tap Retry. Your credits are safe."
       : type === "WRONG_PAPER_SIZE"

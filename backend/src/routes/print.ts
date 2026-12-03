@@ -2,6 +2,7 @@ import { Router } from "express";
 import fs from "fs";
 import path from "path";
 import { exec, execFile } from "child_process";
+import { timingSafeEqual } from "crypto";
 import { PDFParse } from "pdf-parse";
 import QRCode from "qrcode";
 import { db } from "../db";
@@ -61,6 +62,10 @@ function isPaperSize(input: unknown): input is PaperSize {
   return PAPER_SIZE_MEDIA.some(size => size.value === input);
 }
 
+function printHoldId(job: { logTable: "print_logs" | "guest_print_logs"; logId: number }): string {
+  return `${job.logTable}:${job.logId}`;
+}
+
 function sanitizeLayout(input: unknown): Layout {
   if (typeof input === "string" && VALID_LAYOUTS.includes(input as Layout)) {
     return input as Layout;
@@ -77,6 +82,28 @@ function getCupsMediaString(size: PaperSize): string {
 function getCupsOrientationFlag(layout: Layout): string {
   // IPP orientation-requested: 3 = portrait, 4 = landscape
   return layout === "landscape" ? "orientation-requested=4" : "orientation-requested=3";
+}
+
+function buildCupsArgs(
+  pdfPath: string,
+  paperSize: PaperSize,
+  colorMode: "bw" | "color",
+  layout: Layout,
+  copies: number,
+  pages: number[],
+): string[] {
+  const args = [
+    "-d", PRINTER_NAME,
+    "-n", String(copies),
+    "-o", `ColorModel=${colorMode === "color" ? "RGB" : "Gray"}`,
+    "-o", `media=${getCupsMediaString(paperSize)}`,
+    "-o", "print-scaling=fit",
+    "-o", "collate=true",
+    "-o", getCupsOrientationFlag(layout),
+  ];
+  if (pages.length) args.push("-P", pages.join(","));
+  args.push(pdfPath);
+  return args;
 }
 
 async function ensurePdf(
@@ -163,6 +190,7 @@ const printJobs = new Map<string, {
   filePath: string | null;
   sessionId: string;
   alertId: number | null;
+  holdId: string;
   retries: number;
   deferredCharge: boolean;
   creditClaimKey: string;
@@ -170,6 +198,8 @@ const printJobs = new Map<string, {
   chargeFailed: boolean;
   colorMode: "bw" | "color";
   cupsArgs: string[];
+  layout: Layout;
+  selectedPages: number[];
   stalled: boolean;
   probableMismatch: boolean;
   autoCancelled?: boolean;
@@ -225,6 +255,7 @@ function refundPrintJob(jobId: string, reason: string): number | null {
     }
     job.refunded = true;
     activeCreditClaims.delete(job.creditClaimKey);
+    logSystem("PRINT_CREDIT_HOLD_RELEASED", `session=${job.sessionId}; holdId=${job.holdId}; amount=${job.totalCost}; guest=${job.isGuest}; reason=${reason}`);
     return job.deferredCharge ? 0 : job.totalCost;
   } else {
     const restored = db.transaction(() => {
@@ -239,6 +270,7 @@ function refundPrintJob(jobId: string, reason: string): number | null {
     })();
     job.refunded = true;
     activeCreditClaims.delete(job.creditClaimKey);
+    logSystem("PRINT_CREDIT_HOLD_RELEASED", `session=${job.sessionId}; holdId=${job.holdId}; amount=${job.totalCost}; returned=${restored}; reason=${reason}`);
     return restored;
   }
 }
@@ -287,18 +319,132 @@ export async function resumeTrackedPrintJob(jobId: string): Promise<{ success: b
   }
 }
 
-async function retryStalledPrintJob(jobId: string): Promise<{ success: boolean; error?: string; jobId?: string }> {
+interface RetryPrintSettings {
+  paperSize: PaperSize;
+  layout: Layout;
+  colorMode: "bw" | "color";
+  selectedPages: number[];
+  copies: number;
+  totalCost: number;
+}
+
+async function cancelJobBeforeResubmit(jobId: string): Promise<void> {
+  const queueOutput = await new Promise<string>((resolve, reject) => {
+    execFile("lpstat", ["-W", "not-completed", "-o", PRINTER_NAME], { timeout: 5000 }, (error, stdout, stderr) => {
+      if (error) return reject(new Error(String(stderr || error.message)));
+      resolve(String(stdout || ""));
+    });
+  });
+  const isQueued = containsCupsJob(queueOutput, jobId);
+  if (!isQueued) {
+    if (cancelledJobs.has(jobId)) return;
+    const state = await getCupsJobState(jobId);
+    if (state.state === "completed") {
+      throw new Error("The previous CUPS job already completed; refusing to create a duplicate print.");
+    }
+    if (state.state === "canceled" || state.state === "aborted") return;
+    if (state.state === "unknown") {
+      throw new Error("Could not verify that the previous CUPS job is stopped; retry is paused to prevent a duplicate.");
+    }
+  }
+
+  try {
+    await new Promise<void>((resolve, reject) => {
+      execFile("cancel", [jobId], { timeout: 10000 }, error => error ? reject(error) : resolve());
+    });
+  } catch (error) {
+    const afterCancel = await new Promise<string>((resolve, reject) => {
+      execFile("lpstat", ["-W", "not-completed", "-o", PRINTER_NAME], { timeout: 5000 }, (statError, stdout, stderr) => {
+        if (statError) return reject(new Error(String(stderr || statError.message)));
+        resolve(String(stdout || ""));
+      });
+    });
+    if (containsCupsJob(afterCancel, jobId)) {
+      throw new Error(`Could not cancel previous CUPS job ${jobId}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+  const afterStop = await new Promise<string>((resolve, reject) => {
+    execFile("lpstat", ["-W", "not-completed", "-o", PRINTER_NAME], { timeout: 5000 }, (error, stdout, stderr) => {
+      if (error) return reject(new Error(String(stderr || error.message)));
+      resolve(String(stdout || ""));
+    });
+  });
+  if (containsCupsJob(afterStop, jobId)) {
+    throw new Error(`Previous CUPS job ${jobId} is still queued; refusing to submit a duplicate.`);
+  }
+  const finalState = await getCupsJobState(jobId);
+  if (finalState.state === "completed") {
+    throw new Error("The previous CUPS job completed while being canceled; refusing to create a duplicate print.");
+  }
+  if (finalState.state !== "canceled" && finalState.state !== "aborted") {
+    throw new Error("CUPS has not confirmed that the previous job stopped; retry is paused to prevent a duplicate.");
+  }
+}
+
+async function retryStalledPrintJob(
+  jobId: string,
+  settings?: RetryPrintSettings,
+): Promise<{ success: boolean; error?: string; jobId?: string }> {
   const job = printJobs.get(jobId);
-  if (!job || job.refunded || !job.stalled) return { success: false, error: "No stalled print is available to retry." };
-  if (job.retries >= 1) return { success: false, error: "This job has already been retried once." };
+  if (!job || job.refunded || (!job.stalled && !job.alertId)) {
+    return { success: false, error: "No held print is available to retry." };
+  }
   if (retryingStalledJobs.has(jobId)) return { success: false, error: "A retry is already being submitted." };
   retryingStalledJobs.add(jobId);
   clearStallRefundTimer(jobId);
   let retrySubmitted = false;
 
   try {
+    await cancelJobBeforeResubmit(jobId);
     const readiness = await printerReady();
     if (!readiness.ok) return { success: false, error: `Printer is not ready yet. ${readiness.reason}` };
+    const next = settings ?? {
+      paperSize: job.paperSize,
+      layout: job.layout,
+      colorMode: job.colorMode,
+      selectedPages: job.selectedPages,
+      copies: job.copies,
+      totalCost: job.totalCost,
+    };
+
+    if (next.totalCost !== job.totalCost) {
+      if (job.isGuest) {
+        if (getGuestCredits() < next.totalCost) {
+          return { success: false, error: `Not enough credits for the updated print. Need ${next.totalCost} credits.` };
+        }
+      } else {
+        try {
+          db.transaction(() => {
+            restoreRfidCredits(db, job.rfid, "print", String(job.logId), false);
+            consumeRfidCredits(db, job.rfid, next.totalCost, "print", String(job.logId), "reserved");
+          })();
+        } catch {
+          return { success: false, error: "Not enough available credits for the updated print. Your existing hold is unchanged." };
+        }
+      }
+    }
+
+    job.paperSize = next.paperSize;
+    job.layout = next.layout;
+    job.colorMode = next.colorMode;
+    job.selectedPages = next.selectedPages;
+    job.pages = next.selectedPages.length;
+    job.copies = next.copies;
+    job.totalCost = next.totalCost;
+    job.cupsArgs = buildCupsArgs(
+      job.pdfPath,
+      job.paperSize,
+      job.colorMode,
+      job.layout,
+      job.copies,
+      job.selectedPages.length < (getSession(job.sessionId)?.pageCount ?? job.pages)
+        ? job.selectedPages
+        : [],
+    );
+    db.prepare(`UPDATE ${job.logTable} SET pages = ?, copies = ?, color_mode = ?, status = 'stalled' WHERE id = ?`)
+      .run(job.pages, job.copies, job.colorMode, job.logId);
+    logSystem("PRINT_CREDIT_HOLD_REUSED", `session=${job.sessionId}; holdId=${job.holdId}; amount=${job.totalCost}; previous_job=${jobId}`);
+
     const { stdout } = await new Promise<{ stdout: string }>((resolve, reject) => {
       execFile("lp", job.cupsArgs, { timeout: 120000 }, (error, output, stderr) => {
         if (error) return reject(new Error(String(stderr || error.message)));
@@ -311,7 +457,7 @@ async function retryStalledPrintJob(jobId: string): Promise<{ success: boolean; 
     }
 
     try {
-      db.prepare(`UPDATE ${job.logTable} SET job_id = ?, status = 'queued', refunded_at = NULL WHERE id = ?`)
+      db.prepare(`UPDATE ${job.logTable} SET job_id = ?, status = 'queued', refunded_at = NULL, completed_at = NULL WHERE id = ?`)
         .run(newJobId, job.logId);
     } catch (error) {
       execFile("cancel", [newJobId], cancelError => {
@@ -331,7 +477,7 @@ async function retryStalledPrintJob(jobId: string): Promise<{ success: boolean; 
     printJobs.set(newJobId, job);
     cancelledJobs.delete(newJobId);
     retrySubmitted = true;
-    logSystem("PRINT_STALL_RETRIED", `session=${job.sessionId}; previous_job=${jobId}; new_job=${newJobId}; paper=${job.paperSize}`);
+    logSystem("PRINT_STALL_RETRIED", `session=${job.sessionId}; holdId=${job.holdId}; previous_job=${jobId}; new_job=${newJobId}; paper=${job.paperSize}`);
     watchJob(newJobId);
     return { success: true, jobId: newJobId };
   } catch (error) {
@@ -342,7 +488,7 @@ async function retryStalledPrintJob(jobId: string): Promise<{ success: boolean; 
   }
 }
 
-router.post("/api/print/cancel/:jobId", (req, res) => {
+router.post("/api/print/cancel/:jobId", async (req, res) => {
   const jobId = req.params.jobId;
   const keepFile = req.body?.keepFile === true;
   if (!/^[A-Za-z0-9_.-]+$/.test(jobId)) return res.status(400).json({ error: "Invalid job." });
@@ -352,6 +498,12 @@ router.post("/api/print/cancel/:jobId", (req, res) => {
 
   if (job.stalled) {
     clearStallRefundTimer(jobId);
+    try {
+      await cancelJobBeforeResubmit(jobId);
+    } catch (error) {
+      armStallRefundTimer(jobId);
+      return res.status(409).json({ error: error instanceof Error ? error.message : "Could not safely cancel the print." });
+    }
     const refunded = refundPrintJob(jobId, "Print refunded: cancelled by user");
     if (refunded === null) return res.status(409).json({ error: "Job already finished" });
     if (job.alertId) resolvePrinterAlert(job.alertId, "Kiosk User", refunded);
@@ -383,13 +535,138 @@ router.post("/api/print/cancel/:jobId", (req, res) => {
   });
 });
 
+router.post("/api/print/prepare-change/:jobId", async (req, res) => {
+  const { jobId } = req.params;
+  const job = printJobs.get(jobId);
+  if (!job || job.refunded || (!job.stalled && !job.alertId)) {
+    return res.status(409).json({ error: "No active print hold is available to change." });
+  }
+  if (job.stalled) return res.json({ success: true, holdId: job.holdId });
+  if (retryingStalledJobs.has(jobId)) {
+    return res.status(409).json({ error: "A print action is already being processed." });
+  }
+
+  retryingStalledJobs.add(jobId);
+  try {
+    await cancelJobBeforeResubmit(jobId);
+    cancelledJobs.add(jobId);
+    job.stalled = true;
+    armStallRefundTimer(jobId);
+    try {
+      db.prepare(`UPDATE ${job.logTable} SET status = 'stalled' WHERE id = ?`).run(job.logId);
+    } catch (error) {
+      logSystem("PRINT_HOLD_STATUS_UPDATE_FAILED", `session=${job.sessionId}; holdId=${job.holdId}; job=${jobId}; error=${String(error)}`);
+      return res.status(500).json({ error: "The print was stopped, but its hold status could not be saved. You can still retry or cancel." });
+    }
+    logSystem("PRINT_CREDIT_HOLD_REUSED", `session=${job.sessionId}; holdId=${job.holdId}; amount=${job.totalCost}; action=change-paper; job=${jobId}`);
+    res.json({ success: true, holdId: job.holdId });
+  } catch (error) {
+    res.status(409).json({ error: error instanceof Error ? error.message : "Could not safely stop the previous print job." });
+  } finally {
+    retryingStalledJobs.delete(jobId);
+  }
+});
+
 router.post("/api/print/retry/:jobId", async (req, res) => {
   const job = printJobs.get(req.params.jobId);
-  const result = job?.stalled
-    ? await retryStalledPrintJob(req.params.jobId)
+  let settings: RetryPrintSettings | undefined;
+  if (job && (job.stalled || job.alertId) && req.body && Object.keys(req.body).length > 0) {
+    const body = req.body as Record<string, unknown>;
+    const paperSize = body.paperSize ?? job.paperSize;
+    if (!isPaperSize(paperSize)) {
+      return res.status(400).json({ error: "Paper size must be A4, Letter, or Long.", errorCode: "INVALID_PAPER_SIZE" });
+    }
+    const colorMode: "bw" | "color" = body.colorMode === "color" ? "color" : "bw";
+    const layout = sanitizeLayout(body.layout);
+    const copies = body.copies === undefined ? job.copies : Number(body.copies);
+    const maxCopiesPerJob = getMaxCopiesPerJob();
+    if (!Number.isSafeInteger(copies) || copies < 1 || copies > maxCopiesPerJob) {
+      return res.status(400).json({ error: `Copies must be a whole number from 1 to ${maxCopiesPerJob}.`, errorCode: "INVALID_COPIES" });
+    }
+    const range = String(body.pageRange ?? "all").trim();
+    const totalPages = getSession(job.sessionId)?.pageCount ?? job.pages;
+    const selectedPages = range === "all" || range === ""
+      ? Array.from({ length: totalPages }, (_, index) => index + 1)
+      : parsePageRange(range, totalPages);
+    if (!selectedPages) return res.status(400).json({ error: `Invalid page range. This document has ${totalPages} page(s).` });
+
+    const pricing = getPrintPricing();
+    const expectedPricing = body.pricing as { bwCreditsPerPage?: unknown; colorCreditsPerPage?: unknown } | undefined;
+    if (
+      expectedPricing &&
+      (expectedPricing.bwCreditsPerPage !== pricing.bwCreditsPerPage ||
+        expectedPricing.colorCreditsPerPage !== pricing.colorCreditsPerPage)
+    ) {
+      return res.status(409).json({
+        error: "Print pricing changed. Please review the updated total before continuing.",
+        pricing,
+      });
+    }
+    settings = {
+      paperSize,
+      layout,
+      colorMode,
+      selectedPages,
+      copies,
+      totalCost: calculatePrintCredits(selectedPages.length * copies, colorMode, pricing),
+    };
+  }
+
+  const result = job?.stalled || (job?.alertId && settings)
+    ? await retryStalledPrintJob(req.params.jobId, settings)
     : await resumeTrackedPrintJob(req.params.jobId);
   if (!result.success) return res.status(409).json({ error: result.error });
-  res.json({ success: true, jobId: result.jobId });
+  res.json({
+    success: true,
+    jobId: result.jobId,
+    holdId: job?.holdId,
+    creditsPending: job?.totalCost,
+    pagesPrinted: job?.pages,
+    copies: job?.copies,
+    colorMode: job?.colorMode,
+    paperSize: job?.paperSize,
+    layout: job?.layout,
+  });
+});
+
+router.get("/api/debug/holds/:sessionId", (req, res) => {
+  const expectedToken = process.env.PRINT_HOLD_DEBUG_TOKEN;
+  if (!expectedToken) return res.status(404).json({ error: "Hold diagnostics are disabled." });
+  const suppliedToken = req.header("x-debug-token") ?? "";
+  const expectedBuffer = Buffer.from(expectedToken);
+  const suppliedBuffer = Buffer.from(suppliedToken);
+  if (
+    suppliedBuffer.length !== expectedBuffer.length ||
+    !timingSafeEqual(suppliedBuffer, expectedBuffer)
+  ) return res.status(403).json({ error: "Invalid debug token." });
+
+  const sessionId = req.params.sessionId;
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(sessionId)) {
+    return res.status(400).json({ error: "Invalid session ID." });
+  }
+  const sessionJobs = Array.from(printJobs.entries())
+    .filter(([, job]) => job.sessionId === sessionId)
+    .map(([jobId, job]) => {
+      const reserved = job.isGuest
+        ? 0
+        : (db.prepare(`
+            SELECT COALESCE(SUM(credits), 0) AS credits
+            FROM rfid_credit_allocations
+            WHERE rfid = ? AND reference_type = 'print'
+              AND reference_id = ? AND status = 'reserved'
+          `).get(job.rfid, String(job.logId)) as { credits: number }).credits;
+      return {
+        sessionId: job.sessionId,
+        holdId: job.holdId,
+        jobId,
+        status: job.refunded ? "released" : job.stalled ? "stalled" : "active",
+        amount: job.totalCost,
+        reservedCredits: reserved,
+        guestDeferredCharge: job.isGuest && job.deferredCharge,
+        refunded: job.refunded,
+      };
+    });
+  res.json({ sessionId, holds: sessionJobs });
 });
 
 router.get("/api/print/pricing", (_req, res) => {
@@ -464,6 +741,10 @@ function markPrintJobCompleted(jobId: string) {
     }
   }
   recordSuccessfulPrintUsage(job.logTable, job.logId);
+  logSystem(
+    job.chargeFailed ? "PRINT_CREDIT_HOLD_RELEASED" : "PRINT_CREDIT_HOLD_COMMITTED",
+    `session=${job.sessionId}; holdId=${job.holdId}; amount=${job.totalCost}; job=${jobId}; chargeFailed=${job.chargeFailed}`,
+  );
   activeCreditClaims.delete(job.creditClaimKey);
 }
 
@@ -1174,25 +1455,19 @@ router.post("/api/print/qr-confirm/:sessionId", async (req, res) => {
     }
   }
 
-  const cupsColorFlag = colorMode === "color" ? "RGB" : "Gray";
-  const cupsMediaString = getCupsMediaString(paperSize);
-  const cupsOrientationFlag = getCupsOrientationFlag(layout);
   const safePdfPath = path.resolve(pdfPath);
   if (!path.isAbsolute(safePdfPath) || !fs.existsSync(safePdfPath) || !fs.statSync(safePdfPath).isFile()) {
     releasePrintClaim();
     return res.status(400).json({ error: "The uploaded print file is no longer available." });
   }
-  const lpArgs = [
-    "-d", PRINTER_NAME,
-    "-n", String(copies),
-    "-o", `ColorModel=${cupsColorFlag}`,
-    "-o", `media=${cupsMediaString}`,
-    "-o", "print-scaling=fit",
-    "-o", "collate=true",
-    "-o", cupsOrientationFlag,
-  ];
-  if (cupsRangeFlag) lpArgs.push("-P", selectedPages.join(","));
-  lpArgs.push(safePdfPath);
+  const lpArgs = buildCupsArgs(
+    safePdfPath,
+    paperSize,
+    colorMode,
+    layout,
+    copies,
+    cupsRangeFlag ? selectedPages : [],
+  );
 
   let logId: number;
   try {
@@ -1223,12 +1498,15 @@ router.post("/api/print/qr-confirm/:sessionId", async (req, res) => {
       errorCode: "INSUFFICIENT_CREDITS",
     });
   }
+  const holdId = `${logTable}:${logId}`;
+  logSystem("PRINT_CREDIT_HOLD_CREATED", `session=${sessionId}; holdId=${holdId}; amount=${totalCost}; guest=${isGuest}`);
 
   execFile("lp", lpArgs, { timeout: 120000 }, (error, stdout, stderr) => {
     if (error) {
       try {
         db.prepare(`UPDATE ${logTable} SET status = 'failed' WHERE id = ?`).run(logId);
         if (!isGuest) restoreRfidCredits(db, rfid, "print", String(logId), false);
+        logSystem("PRINT_CREDIT_HOLD_RELEASED", `session=${sessionId}; holdId=${holdId}; amount=${totalCost}; reason=CUPS submission failed`);
       } catch (logError) {
         console.error("Could not record failed print submission:", logError);
       }
@@ -1244,6 +1522,7 @@ router.post("/api/print/qr-confirm/:sessionId", async (req, res) => {
       if (jobId) execFile("cancel", [jobId], () => {});
       db.prepare(`UPDATE ${logTable} SET status = 'failed' WHERE id = ?`).run(logId);
       if (!isGuest) restoreRfidCredits(db, rfid, "print", String(logId), false);
+      logSystem("PRINT_CREDIT_HOLD_RELEASED", `session=${sessionId}; holdId=${holdId}; amount=${totalCost}; reason=print record update failed`);
       releasePrintClaim();
       console.error("Could not save accepted print job:", saveError);
       return res.status(500).json({ error: "Could not record the print job. The queued job was cancelled and no credits were deducted." });
@@ -1262,6 +1541,7 @@ router.post("/api/print/qr-confirm/:sessionId", async (req, res) => {
       }
       deleteSession(sessionId);
       if (!isGuest) restoreRfidCredits(db, rfid, "print", String(logId), false);
+      logSystem("PRINT_CREDIT_HOLD_RELEASED", `session=${sessionId}; holdId=${holdId}; amount=${totalCost}; reason=untrackable CUPS job`);
       releasePrintClaim();
       return res.status(502).json({ error: "CUPS accepted the job, but the kiosk could not track its status. No credits were charged; verify the printer before trying again." });
     } else if (/^[A-Za-z0-9_.-]+$/.test(jobId)) {
@@ -1270,7 +1550,7 @@ router.post("/api/print/qr-confirm/:sessionId", async (req, res) => {
         pages: selectedPages.length, copies, fileName: fileName ?? path.basename(safePdfPath),
         paperSize, pdfPath: safePdfPath, filePath: filePath ?? null, sessionId, alertId: null, retries: 0,
         deferredCharge: true, creditClaimKey, charged: false, chargeFailed: false, colorMode,
-        cupsArgs: lpArgs, stalled: false, probableMismatch: false,
+        cupsArgs: lpArgs, layout, selectedPages, holdId, stalled: false, probableMismatch: false,
       });
       watchJob(jobId);
       releasePrintSession(sessionId);
@@ -1279,6 +1559,7 @@ router.post("/api/print/qr-confirm/:sessionId", async (req, res) => {
       success: true,
       output: String(stdout).trim(),
       jobId: jobId ?? null,
+      holdId,
       creditsCharged: 0,
       creditsPending: totalCost,
       pagesPrinted: selectedPages.length,

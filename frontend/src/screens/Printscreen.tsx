@@ -129,6 +129,7 @@ export default function PrintScreen({ onBack, theme, onToggleTheme }: Props) {
   const [printHint, setPrintHint] = useState("");
   const [printCancelled, setPrintCancelled] = useState(false);
   const [printJobId, setPrintJobId] = useState<string | null>(null);
+  const [printHoldId, setPrintHoldId] = useState<string | null>(null);
   const [cancelConfirmOpen, setCancelConfirmOpen] = useState(false);
   const [cancellingPrint, setCancellingPrint] = useState(false);
   const [cancelRefund, setCancelRefund] = useState(0);
@@ -524,6 +525,7 @@ export default function PrintScreen({ onBack, theme, onToggleTheme }: Props) {
         const j = await r.json();
         if (j.state === "done") {
           transitionPrinterAlert(null, "backend-confirmed-complete");
+          setPrintHoldId(null);
           setInvoice((current: any) => current ? {
             ...current,
             creditsCharged: j.creditsCharged ?? current.creditsCharged,
@@ -540,11 +542,14 @@ export default function PrintScreen({ onBack, theme, onToggleTheme }: Props) {
         }
         if (j.autoCancelled) {
           transitionPrinterAlert(null, "backend-auto-cancelled");
+          setPrintHoldId(null);
+          printJobIdRef.current = null;
           onBack();
           return;
         }
         if (j.state === "cancelled") {
           transitionPrinterAlert(null, "backend-confirmed-cancelled");
+          setPrintHoldId(null);
           setPrintCancelled(true);
           setErrorMsg("The print did not finish and was cancelled. No credits were deducted. Check the paper size, then start Print again.");
           setStep("error");
@@ -552,6 +557,7 @@ export default function PrintScreen({ onBack, theme, onToggleTheme }: Props) {
         }
         if (j.state === "failed") {
           transitionPrinterAlert(null, "backend-confirmed-failed");
+          setPrintHoldId(null);
           setPrintCancelled(true);
           setErrorMsg("The printer could not confirm that the job finished. No credits were deducted. Check the paper and printer, then try again.");
           setStep("error");
@@ -577,11 +583,16 @@ export default function PrintScreen({ onBack, theme, onToggleTheme }: Props) {
       setPaperLoadConfirmOpen(true);
       return;
     }
-       if (!sessionId || printingRef.current) return;   // ignore a second tap while one print is running
+    if (!sessionId || printingRef.current) return;   // ignore a second tap while one print is running
+    const reusingHold = !!printHoldId && !!printJobIdRef.current;
+    if (reusingHold) printActionPendingRef.current = true;
     printingRef.current = true;
     setStep("printing");
     try {
-      const res = await fetch(`${API}/api/print/qr-confirm/${sessionId}`, {
+      const requestUrl = reusingHold
+        ? `${API}/api/print/retry/${encodeURIComponent(printJobIdRef.current ?? "")}`
+        : `${API}/api/print/qr-confirm/${sessionId}`;
+      const res = await fetch(requestUrl, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -604,8 +615,15 @@ export default function PrintScreen({ onBack, theme, onToggleTheme }: Props) {
         cancelRequestedRef.current = false;
         setPrintJobId(data.jobId ?? null);
         printJobIdRef.current = data.jobId ?? null;
-        seenPrinterAlertKeysRef.current.clear();
-        transitionPrinterAlert(null, "new-print-job");
+        setPrintHoldId(data.holdId ?? printHoldId);
+        if (reusingHold && data.jobId) {
+          seenPrinterAlertKeysRef.current.delete(`${sessionId}:${data.jobId}`);
+          transitionPrinterAlert(null, "held-job-resubmitted");
+          printActionPendingRef.current = false;
+        } else {
+          seenPrinterAlertKeysRef.current.clear();
+          transitionPrinterAlert(null, "new-print-job");
+        }
         refreshGuestCredits();
         setInvoice({
           creditsCharged: data.creditsCharged ?? 0,
@@ -616,10 +634,15 @@ export default function PrintScreen({ onBack, theme, onToggleTheme }: Props) {
           layout: supportsLandscape ? layout : "portrait",
           output: data.output ?? "",
         });
-        await waitForPrint(data.jobId ?? null);
+        if (!reusingHold) await waitForPrint(data.jobId ?? null);
       } else if (data.errorCode === "INSUFFICIENT_CREDITS" || data.errorCode === "BIN_STUCK_AND_INSUFFICIENT") {
         await refreshGuestCredits();
-        setStep("confirm");
+        if (reusingHold) {
+          setStep("confirm");
+          setErrorMsg(data.error ?? "Not enough credits for the updated print.");
+          printActionPendingRef.current = false;
+          return;
+        }
         if (isGuestPrint && (data.errorCode === "BIN_STUCK_AND_INSUFFICIENT" || data.jamActive)) {
           setJamShortfall(data.shortfall ?? Math.max(0, creditCost - guestCredits));
           setJamModalOpen(true);
@@ -635,11 +658,13 @@ export default function PrintScreen({ onBack, theme, onToggleTheme }: Props) {
         }
       } else {
         setErrorMsg(data.error ?? "Print failed.");
-        setStep("error");
+        setStep(reusingHold ? "confirm" : "error");
+        if (reusingHold) printActionPendingRef.current = false;
       }
     } catch {
       setErrorMsg("Could not reach backend.");
-      setStep("error");
+      setStep(reusingHold ? "confirm" : "error");
+      if (reusingHold) printActionPendingRef.current = false;
     } finally { printingRef.current = false; }
   };
 
@@ -713,18 +738,37 @@ export default function PrintScreen({ onBack, theme, onToggleTheme }: Props) {
     const activeJobId = printJobIdRef.current ?? printJobId;
     if (!activeJobId) return;
     setErrorMsg("");
+    if (action === "change") {
+      printActionPendingRef.current = true;
+      try {
+        const response = await fetch(`${API}/api/print/prepare-change/${encodeURIComponent(activeJobId)}`, {
+          method: "POST",
+        });
+        const data = await response.json();
+        if (!response.ok || !data.success) {
+          printActionPendingRef.current = false;
+          setErrorMsg(data.error ?? "Could not safely stop the previous print.");
+          return;
+        }
+      } catch {
+        printActionPendingRef.current = false;
+        setErrorMsg("Could not reach the printer service.");
+        return;
+      }
+      transitionPrinterAlert(null, "user-change-paper-size");
+      setStep("confirm");
+      setPaperSizeMenuOpen(true);
+      printingRef.current = false;
+      cancelRequestedRef.current = false;
+      printActionPendingRef.current = false;
+      return;
+    }
     if (action === "retry") printActionPendingRef.current = true;
-    if (action !== "retry") cancelRequestedRef.current = true;
+    cancelRequestedRef.current = action === "cancel";
     try {
       const response = action === "retry"
         ? await fetch(`${API}/api/print/retry/${encodeURIComponent(activeJobId)}`, { method: "POST" })
-        : await fetch(`${API}/api/print/cancel/${encodeURIComponent(activeJobId)}`, action === "change"
-          ? {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ keepFile: true }),
-            }
-          : { method: "POST" });
+        : await fetch(`${API}/api/print/cancel/${encodeURIComponent(activeJobId)}`, { method: "POST" });
       const data = await response.json();
       if (!response.ok || !data.success) {
         printActionPendingRef.current = false;
@@ -739,7 +783,7 @@ export default function PrintScreen({ onBack, theme, onToggleTheme }: Props) {
         return;
       }
 
-      transitionPrinterAlert(null, action === "retry" ? "user-retry" : autoReturnHome ? "idle-auto-cancel" : `user-${action}`);
+      transitionPrinterAlert(null, action === "retry" ? "user-retry" : autoReturnHome ? "idle-auto-cancel" : "user-cancel");
       if (action === "retry") {
         if (data.jobId) {
           setPrintJobId(data.jobId);
@@ -755,11 +799,6 @@ export default function PrintScreen({ onBack, theme, onToggleTheme }: Props) {
       await refreshGuestCredits();
       if (autoReturnHome) {
         onBack();
-        return;
-      }
-      if (action === "change") {
-        setStep("confirm");
-        setPaperSizeMenuOpen(true);
         return;
       }
       setCancelAlreadyFinished(false);
