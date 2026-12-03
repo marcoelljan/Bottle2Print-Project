@@ -36,14 +36,14 @@ export interface PrinterAlertContext {
 }
 
 export function classifyPrinterProblem(reasonText: string): PrinterAlertType | null {
-  const reasons = reasonText.toLowerCase();
+  const reasons = reasonText.toLowerCase()
+    .split(/[\s,;]+/)
+    .filter(reason => reason && !/(?:-warning|-report)$/.test(reason))
+    .join(" ");
   if (/media-size-mismatch|size mismatch|requested media .* loaded paper|loaded paper .* requested media/.test(reasons)) {
     return "WRONG_PAPER_SIZE";
   }
-  if (/\bmedia-jam\b/.test(reasons)) return "PAPER_JAM";
-  if (/\bmedia-needed\b/.test(reasons)) return "WRONG_PAPER_SIZE";
-  if (/\b(?:media-empty|media-empty-error|media-empty-warning)\b/.test(reasons)) return "NO_PAPER";
-  if (/\boffline\b|printer-not-connected|connecting-to-device/.test(reasons)) return "PRINTER_OFFLINE";
+  if (/\b(?:media-empty|media-empty-error|media-needed|media-jam)\b/.test(reasons)) return "NO_PAPER";
   if (/\bcover-open\b|door-open/.test(reasons)) return "COVER_OPEN";
   if (/marker-supply-empty|ink.*empty|cartridge.*empty/.test(reasons)) return "INK_EMPTY";
   return null;

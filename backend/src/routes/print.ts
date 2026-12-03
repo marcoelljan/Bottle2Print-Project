@@ -12,7 +12,7 @@ import { getGuestCredits, tryDeductGuestCredits, endGuestSession, addGuestCredit
 import { broadcast } from "../wsHub";
 import { isVerified } from "../pinAuth";
 import { isDisabled, disabledMessage } from "../kioskControls";
-import { printerReady } from "../sensorHealth";
+import { getPrinterAvailability, printerReady, recoverPrinterQueue } from "../sensorHealth";
 import { PDFDocument } from "pdf-lib";
 import { calculatePrintCredits, getMaxCopiesPerJob, getPrintPricing } from "../printPricing";
 import { recordSuccessfulPrintUsage } from "../printerInk";
@@ -33,17 +33,20 @@ import {
   resolveAllPrinterAlerts,
   resolvePrinterAlert,
   resolvePrinterAlertsForJob,
+  type PrinterAlertType,
 } from "../printerAlerts";
 
 const router = Router();
 const PI_IP = process.env.PI_IP || "localhost";
 
-const PAPER_SIZE_MEDIA = [
-  { value: "A4", cupsMedia: "A4" },
-  { value: "Letter", cupsMedia: "Letter" },
-  { value: "Long", cupsMedia: "Custom.8.5x13in" },
-] as const;
-type PaperSize = typeof PAPER_SIZE_MEDIA[number]["value"];
+type PaperSize = "A4" | "Letter" | "Long";
+const PAPER_SIZE_MEDIA: Record<PaperSize, string> = {
+  A4: "A4",
+  Letter: "Letter",
+  Long: "Custom.8.5x13in",
+};
+let ppdPageSizeValues: Set<string> | null = null;
+let ppdHasPageSizeOption = false;
 const CUPS_JOB_STATE_BY_ENUM: Record<number, string> = {
   3: "pending",
   4: "held",
@@ -59,7 +62,7 @@ type Layout = typeof VALID_LAYOUTS[number];
 const DEFAULT_LAYOUT: Layout = "portrait";
 
 function isPaperSize(input: unknown): input is PaperSize {
-  return PAPER_SIZE_MEDIA.some(size => size.value === input);
+  return typeof input === "string" && Object.prototype.hasOwnProperty.call(PAPER_SIZE_MEDIA, input);
 }
 
 function printHoldId(job: { logTable: "print_logs" | "guest_print_logs"; logId: number }): string {
@@ -74,9 +77,7 @@ function sanitizeLayout(input: unknown): Layout {
 }
 
 function getCupsMediaString(size: PaperSize): string {
-  const option = PAPER_SIZE_MEDIA.find(candidate => candidate.value === size);
-  if (!option) throw new Error(`Unsupported paper size: ${size}`);
-  return option.cupsMedia;
+  return PAPER_SIZE_MEDIA[size];
 }
 
 function getCupsOrientationFlag(layout: Layout): string {
@@ -101,10 +102,78 @@ function buildCupsArgs(
     "-o", "collate=true",
     "-o", getCupsOrientationFlag(layout),
   ];
+  const cupsSize = getCupsMediaString(paperSize);
+  if (
+    ppdHasPageSizeOption &&
+    ppdPageSizeValues &&
+    (ppdPageSizeValues.has(cupsSize) || (cupsSize.startsWith("Custom.") && ppdPageSizeValues.has("Custom")))
+  ) {
+    args.splice(8, 0, "-o", `PageSize=${cupsSize}`);
+  }
   if (pages.length) args.push("-P", pages.join(","));
   args.push(pdfPath);
   return args;
 }
+
+function formatCommandForLog(command: string, args: string[]): string {
+  const quote = (value: string) => `'${value.replace(/'/g, "'\\''")}'`;
+  return [command, ...args].map(quote).join(" ");
+}
+
+function logLpCommand(jobId: string | null, args: string[]): void {
+  const command = formatCommandForLog("lp", args);
+  console.info(`[print] lp command${jobId ? ` job=${jobId}` : ""}: ${command}`);
+  logSystem("PRINT_LP_COMMAND", `job=${jobId ?? "pending"}; ${command}`);
+}
+
+function checkMappedPaperSizesAtStartup(): void {
+  execFile("lpoptions", ["-p", PRINTER_NAME, "-l"], { timeout: 5000 }, (error, stdout, stderr) => {
+    if (error) {
+      logSystem("PRINTER_PAPER_SIZE_CHECK_FAILED", `Could not read PPD options for ${PRINTER_NAME}: ${String(stderr || error.message)}`);
+      return;
+    }
+
+    const optionValuesByName = new Map<string, Set<string>>();
+    for (const line of String(stdout).split(/\r?\n/)) {
+      const optionMatch = line.match(/^\s*([A-Za-z0-9_-]+)\//);
+      if (!optionMatch || !/^(?:PageSize|media)$/i.test(optionMatch[1])) continue;
+      const optionValues = line.slice(line.indexOf(":") + 1);
+      const availableNames = new Set<string>();
+      for (const match of optionValues.matchAll(/(?:^|\s)\*?([A-Za-z0-9][A-Za-z0-9_.-]*)/g)) {
+        availableNames.add(match[1]);
+      }
+      optionValuesByName.set(optionMatch[1].toLowerCase(), availableNames);
+    }
+
+    ppdPageSizeValues = optionValuesByName.get("pagesize") ?? null;
+    ppdHasPageSizeOption = ppdPageSizeValues !== null;
+    const availableMediaNames = optionValuesByName.get("media") ?? ppdPageSizeValues;
+    if (availableMediaNames) {
+      if (!availableMediaNames.has(PAPER_SIZE_MEDIA.A4) && availableMediaNames.has("iso_a4_210x297mm")) {
+        PAPER_SIZE_MEDIA.A4 = "iso_a4_210x297mm";
+      }
+      if (!availableMediaNames.has(PAPER_SIZE_MEDIA.Letter) && availableMediaNames.has("na_letter_8.5x11in")) {
+        PAPER_SIZE_MEDIA.Letter = "na_letter_8.5x11in";
+      }
+    }
+    const missing = Object.entries(PAPER_SIZE_MEDIA)
+      .filter(([, cupsName]) => {
+        const pageSizeNames = optionValuesByName.get("pagesize");
+        const mediaNames = optionValuesByName.get("media");
+        const names = mediaNames ?? pageSizeNames;
+        if (!names) return true;
+        return !names.has(cupsName) && !(cupsName.startsWith("Custom.") && names.has("Custom"));
+      })
+      .map(([uiSize, cupsName]) => `${uiSize}=${cupsName}`);
+    if (missing.length) {
+      logSystem("PRINTER_PAPER_SIZE_UNSUPPORTED", `PPD ${PRINTER_NAME} does not list mapped media names: ${missing.join(", ")}. lpoptions output: ${String(stdout).trim()}`);
+      return;
+    }
+    logSystem("PRINTER_PAPER_SIZE_CHECK", `All mapped media names are present in ${PRINTER_NAME} PPD: ${Object.entries(PAPER_SIZE_MEDIA).map(([size, name]) => `${size}=${name}`).join(", ")}`);
+  });
+}
+
+checkMappedPaperSizesAtStartup();
 
 async function ensurePdf(
   filePath: string,
@@ -172,9 +241,31 @@ function logSystem(action: string, details: string) {
   } catch {}
 }
 
+function createAlertForJob(type: PrinterAlertType, job: {
+  sessionId: string;
+  isGuest: boolean;
+  rfid: string;
+  fileName: string;
+  paperSize: PaperSize;
+  pages: number;
+  copies: number;
+}, jobId: string, source: "cups" | "stall-watchdog" = "cups") {
+  return createPrinterAlert(type, {
+    jobId,
+    sessionId: job.sessionId,
+    source,
+    userId: job.isGuest ? `guest:${job.sessionId}` : job.rfid,
+    fileName: job.fileName,
+    paperSize: job.paperSize,
+    pages: job.pages,
+    copies: job.copies,
+  });
+}
+
 const cancelledJobs = new Set<string>();   // jobs cancelled because they never finished
 const activeCreditClaims = new Set<string>();
 const retryingStalledJobs = new Set<string>();
+const holdingPrinterJobs = new Set<string>();
 const printJobs = new Map<string, {
   rfid: string;
   totalCost: number;
@@ -300,9 +391,7 @@ export async function resumeTrackedPrintJob(jobId: string): Promise<{ success: b
     if (classifyPrinterProblem(`${printerReasons} ${jobState.reasons}`)) {
       return { success: false, error: "Printer still reports an active paper or hardware issue." };
     }
-    await new Promise<void>((resolve, reject) => {
-      execFile("cupsenable", [PRINTER_NAME], error => error ? reject(error) : resolve());
-    });
+    await recoverPrinterQueue();
     const readiness = await printerReady();
     if (!readiness.ok) {
       execFile("cupsdisable", ["-r", "Bottle2Print printer is not ready", PRINTER_NAME], error => {
@@ -396,6 +485,7 @@ async function retryStalledPrintJob(
 
   try {
     await cancelJobBeforeResubmit(jobId);
+    await recoverPrinterQueue();
     const readiness = await printerReady();
     if (!readiness.ok) return { success: false, error: `Printer is not ready yet. ${readiness.reason}` };
     const next = settings ?? {
@@ -445,6 +535,7 @@ async function retryStalledPrintJob(
       .run(job.pages, job.copies, job.colorMode, job.logId);
     logSystem("PRINT_CREDIT_HOLD_REUSED", `session=${job.sessionId}; holdId=${job.holdId}; amount=${job.totalCost}; previous_job=${jobId}`);
 
+    logLpCommand(jobId, job.cupsArgs);
     const { stdout } = await new Promise<{ stdout: string }>((resolve, reject) => {
       execFile("lp", job.cupsArgs, { timeout: 120000 }, (error, output, stderr) => {
         if (error) return reject(new Error(String(stderr || error.message)));
@@ -793,7 +884,7 @@ function getCupsPrinterReasons(): Promise<string> {
     execFile("lpstat", ["-l", "-p", PRINTER_NAME], { timeout: 5000 }, (error, output) => {
       if (error) return reject(error);
       const text = String(output || "");
-      resolve((text.match(/^\s*(?:State|Alerts):\s*(.+)$/gim) ?? []).join("; ").toLowerCase());
+      resolve((text.match(/^\s*(?:State|Alerts|printer-state-reasons):\s*(.+)$/gim) ?? []).join("; ").toLowerCase());
     });
   });
 }
@@ -823,9 +914,7 @@ const printerRecoveryTimer = setInterval(async () => {
         return false;
       }
     })) return;
-    await new Promise<void>((resolve, reject) => {
-      execFile("cupsenable", [PRINTER_NAME], error => error ? reject(error) : resolve());
-    });
+    await recoverPrinterQueue();
     const readiness = await printerReady();
     if (!readiness.ok) {
       execFile("cupsdisable", ["-r", "Bottle2Print printer is not ready", PRINTER_NAME], error => {
@@ -879,20 +968,34 @@ function watchJob(jobId: string) {
     checkInProgress = true;
     execFile("lpstat", ["-W", "not-completed", "-o", PRINTER_NAME], { timeout: 5000 }, (statError, out) => {
       if (statError) {
-        checkInProgress = false;
-        if (!queueCheckFailureLogged) {
-          logSystem("PRINT_QUEUE_CHECK_FAILED", `Could not check printer queue for job ${jobId}: ${statError.message}`);
-          queueCheckFailureLogged = true;
-        }
+        void getPrinterAvailability(true).then(availability => {
+          if (availability.offline) {
+            enterPrinterOffline(jobId, timer, availability.reason ?? statError.message);
+          } else if (!queueCheckFailureLogged) {
+            logSystem("PRINT_QUEUE_CHECK_FAILED", `Could not check printer queue for job ${jobId}: ${statError.message}`);
+            queueCheckFailureLogged = true;
+          }
+        }).catch(error => {
+          if (!queueCheckFailureLogged) {
+            logSystem("PRINT_QUEUE_CHECK_FAILED", `Could not check printer queue for job ${jobId}: ${String(error)}`);
+            queueCheckFailureLogged = true;
+          }
+        }).finally(() => {
+          checkInProgress = false;
+        });
         return;
       }
       queueCheckFailureLogged = false;
       const queued = containsCupsJob(String(out || ""), jobId);
       if (printJobs.get(jobId)?.isGuest) touchGuest();
-      Promise.all([getCupsJobState(jobId), getCupsPrinterReasons()]).then(([jobState, printerReasons]) => {
+      Promise.all([getCupsJobState(jobId), getCupsPrinterReasons(), getPrinterAvailability(true)]).then(([jobState, printerReasons, availability]) => {
         const job = printJobs.get(jobId);
         if (!job || job.refunded || job.stalled) {
           clearInterval(timer);
+          return;
+        }
+        if (availability.offline && jobState.state !== "completed") {
+          enterPrinterOffline(jobId, timer, availability.reason ?? "The printer queue or USB device is unavailable.");
           return;
         }
         const problem = classifyPrinterProblem(`${printerReasons} ${jobState.reasons}`);
@@ -901,17 +1004,12 @@ function watchJob(jobId: string) {
             enterPaperMismatch(jobId, timer, "CUPS reported a media-size mismatch.", "cups");
             return;
           }
+          if (problem === "NO_PAPER" || problem === "PAPER_JAM") {
+            holdForPaperFault(jobId, timer, problem);
+            return;
+          }
           const previousAlert = getOpenPrinterAlert(jobId);
-          const alert = previousAlert ?? createPrinterAlert(problem, {
-            jobId,
-            sessionId: job.sessionId,
-            source: "cups",
-            userId: job.isGuest ? `guest:${job.sessionId}` : job.rfid,
-            fileName: job.fileName,
-            paperSize: job.paperSize,
-            pages: job.pages,
-            copies: job.copies,
-          });
+          const alert = previousAlert ?? createAlertForJob(problem, job, jobId);
           if (alert.job_id === jobId) job.alertId = alert.id;
           if (!previousAlert && alert.job_id === jobId) {
             execFile("cupsdisable", ["-r", `Bottle2Print ${problem}`, PRINTER_NAME], error => {
@@ -1028,6 +1126,100 @@ function enterPaperMismatch(
         if (disableError) logSystem("PRINTER_QUEUE_HOLD_FAILED", `Could not hold queue after a stalled job: ${disableError.message}`);
       });
       recordMismatch();
+    });
+  });
+}
+
+function holdForPaperFault(
+  jobId: string,
+  watcher: NodeJS.Timeout,
+  type: "NO_PAPER" | "PAPER_JAM",
+): void {
+  clearInterval(watcher);
+  if (holdingPrinterJobs.has(jobId)) return;
+  const job = printJobs.get(jobId);
+  if (!job || job.refunded || job.stalled) return;
+  holdingPrinterJobs.add(jobId);
+
+  const hold = () => {
+    job.stalled = true;
+    job.probableMismatch = false;
+    cancelledJobs.add(jobId);
+    try {
+      db.prepare(`UPDATE ${job.logTable} SET status = 'stalled' WHERE id = ?`).run(job.logId);
+    } catch (error) {
+      logSystem("PRINT_PAPER_FAULT_STATUS_UPDATE_FAILED", `session=${job.sessionId}; job=${jobId}; error=${String(error)}`);
+    }
+    const alert = getOpenPrinterAlert(jobId) ?? createAlertForJob(type, job, jobId);
+    if (alert.job_id === jobId) job.alertId = alert.id;
+    armStallRefundTimer(jobId);
+    logSystem("PRINT_PAPER_FAULT_HELD", `session=${job.sessionId}; job=${jobId}; type=${type}; holdId=${job.holdId}; amount=${job.totalCost}`);
+  };
+
+  execFile("cancel", [jobId], { timeout: 10000 }, cancelError => {
+    if (!cancelError) {
+      hold();
+      holdingPrinterJobs.delete(jobId);
+      return;
+    }
+
+    void getCupsJobState(jobId).then(jobState => {
+      if (jobState.state === "completed") {
+        markPrintJobCompleted(jobId);
+        cleanupPrintFiles(jobId);
+        return;
+      }
+      execFile("cupsdisable", ["-r", `Bottle2Print ${type}`, PRINTER_NAME], disableError => {
+        if (disableError) {
+          logSystem("PRINTER_QUEUE_HOLD_FAILED", `Could not hold queue for ${type}: ${disableError.message}`);
+          holdingPrinterJobs.delete(jobId);
+          return;
+        }
+        hold();
+        holdingPrinterJobs.delete(jobId);
+      });
+    }).catch(error => {
+      logSystem("PRINT_PAPER_FAULT_STATE_CHECK_FAILED", `Could not verify job ${jobId} after cancel failed: ${String(error)}`);
+      holdingPrinterJobs.delete(jobId);
+    });
+  });
+}
+
+function enterPrinterOffline(jobId: string, watcher: NodeJS.Timeout, reason: string): void {
+  clearInterval(watcher);
+  const job = printJobs.get(jobId);
+  if (!job || job.refunded || job.stalled) return;
+
+  const holdJob = () => {
+    job.stalled = true;
+    job.probableMismatch = false;
+    cancelledJobs.add(jobId);
+    const alert = getOpenPrinterAlert(jobId) ?? createAlertForJob("PRINTER_OFFLINE", job, jobId);
+    if (alert.job_id === jobId) job.alertId = alert.id;
+    armStallRefundTimer(jobId);
+    logSystem("PRINTER_OFFLINE_PRINT_HELD", `session=${job.sessionId}; job=${jobId}; reason=${reason}`);
+  };
+
+  execFile("cancel", [jobId], { timeout: 10000 }, cancelError => {
+    if (!cancelError) {
+      holdJob();
+      return;
+    }
+    void getCupsJobState(jobId).then(jobState => {
+      if (jobState.state === "completed") {
+        markPrintJobCompleted(jobId);
+        cleanupPrintFiles(jobId);
+        return;
+      }
+      execFile("cupsdisable", ["-r", "Bottle2Print printer offline", PRINTER_NAME], disableError => {
+        if (disableError) {
+          logSystem("PRINTER_QUEUE_HOLD_FAILED", `Could not hold queue after offline detection: ${disableError.message}`);
+          return;
+        }
+        holdJob();
+      });
+    }).catch(error => {
+      logSystem("PRINTER_OFFLINE_JOB_STATE_FAILED", `Could not verify job ${jobId} after cancel failed: ${String(error)}`);
     });
   });
 }
@@ -1447,7 +1639,7 @@ router.post("/api/print/qr-confirm/:sessionId", async (req, res) => {
     return res.status(503).json({ error: "Could not check printer readiness. No credits have been deducted; check the printer connection and try again." });
   }
   if (!printer.ok) {
-    const reportablePaperFault = /media-empty|media-needed|media-jam/i.test(printer.reason ?? "");
+    const reportablePaperFault = /media-empty(?:-error)?|media-needed|media-jam/i.test(printer.reason ?? "");
     if (!reportablePaperFault) {
       releasePrintClaim();
       logSystem("PRINTER_NOT_READY", `${printer.reason} (${isGuest ? "Guest" : "RFID " + rfid})`);
@@ -1501,6 +1693,7 @@ router.post("/api/print/qr-confirm/:sessionId", async (req, res) => {
   const holdId = `${logTable}:${logId}`;
   logSystem("PRINT_CREDIT_HOLD_CREATED", `session=${sessionId}; holdId=${holdId}; amount=${totalCost}; guest=${isGuest}`);
 
+  logLpCommand(null, lpArgs);
   execFile("lp", lpArgs, { timeout: 120000 }, (error, stdout, stderr) => {
     if (error) {
       try {

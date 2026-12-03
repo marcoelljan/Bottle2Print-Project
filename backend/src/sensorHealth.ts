@@ -276,73 +276,188 @@ function runLpstat(args: string[]): Promise<string> {
   });
 }
 
-async function checkPrinterHardware(): Promise<{ ok: boolean; reason?: string }> {
+function runPrinterCommand(command: string, args: string[]): Promise<string> {
+  return new Promise((resolve, reject) => {
+    execFile(command, args, { timeout: 5000 }, (error, stdout, stderr) => {
+      if (error) {
+        reject(new Error(String(stderr || error.message || `${command} failed`).trim()));
+        return;
+      }
+      resolve(String(stdout || ""));
+    });
+  });
+}
+
+async function enableAndAcceptPrinterQueue(): Promise<void> {
+  await runPrinterCommand("cupsenable", [PRINTER_NAME]);
+  await runPrinterCommand("cupsaccept", [PRINTER_NAME]);
+}
+
+export interface PrinterHardwareCheck {
+  ok: boolean;
+  offline: boolean;
+  reason?: string;
+}
+
+async function readPrinterState(): Promise<{
+  printerStatusOutput: string;
+  acceptingOutput: string;
+  detailsOutput: string;
+  deviceOutput: string;
+}> {
+  const [printerStatusOutput, acceptingOutput, detailsOutput, deviceOutput] = await Promise.all([
+    runLpstat(["-p", PRINTER_NAME]),
+    runLpstat(["-a", PRINTER_NAME]),
+    runLpstat(["-l", "-p", PRINTER_NAME]),
+    runLpstat(["-v", PRINTER_NAME]),
+  ]);
+  return { printerStatusOutput, acceptingOutput, detailsOutput, deviceOutput };
+}
+
+function isStoppedQueue(output: string): boolean {
+  return /\b(?:disabled|stopped)\b/i.test(output);
+}
+
+function logOfflinePrinterState(
+  reason: string,
+  state: { printerStatusOutput: string; acceptingOutput: string; detailsOutput: string; deviceOutput: string },
+  deviceCheck?: string,
+): void {
+  const raw = [
+    `lpstat -p ${PRINTER_NAME}:\n${state.printerStatusOutput.trim()}`,
+    `lpstat -a ${PRINTER_NAME}:\n${state.acceptingOutput.trim()}`,
+    `lpstat -l -p ${PRINTER_NAME}:\n${state.detailsOutput.trim()}`,
+    `lpstat -v ${PRINTER_NAME}:\n${state.deviceOutput.trim()}`,
+    deviceCheck ? `lsusb:\n${deviceCheck.trim()}` : "",
+  ].filter(Boolean).join("\n");
+  logSystem("PRINTER_OFFLINE_DECLARED", `${reason}\n${raw}`);
+}
+
+async function checkPrinterHardware(recoverStopped = false): Promise<PrinterHardwareCheck> {
+  let state: Awaited<ReturnType<typeof readPrinterState>>;
   try {
-    const [printerStatusOutput, acceptingOutput, detailsOutput] = await Promise.all([
-      runLpstat(["-p", PRINTER_NAME]),
-      runLpstat(["-a", PRINTER_NAME]),
-      runLpstat(["-l", "-p", PRINTER_NAME]),
-    ]);
-    const allStatus = `${printerStatusOutput}\n${acceptingOutput}`;
-    const reasonsText = detailsOutput
-      .split(/\r?\n/)
-      .filter(line => /(?:Alerts|printer-state-reasons):/i.test(line))
-      .map(line => line.replace(/^.*?(?:Alerts|printer-state-reasons):/i, ""))
-      .join(" ");
-    const reasons = reasonsText.toLowerCase().split(/[\s,]+/).filter(Boolean);
-    const stateFault = /(?:^|[\s,.;])(?:disabled|stopped|paused)(?:$|[\s,.;])/i.test(allStatus) ||
-      /(?:^|[\s,.;])offline(?:$|[\s,.;])/i.test(allStatus);
-    const notAccepting = /not accepting requests/i.test(acceptingOutput);
-    const accepting = /accepting requests/i.test(acceptingOutput) && !notAccepting;
-    const stateReady = /\bis idle\b|\bnow printing\b/i.test(printerStatusOutput);
-    const mediaFault = reasons.some(reason =>
-      /^(?:media-empty|media-needed|media-jam)(?:-warning)?$/.test(reason) ||
-      ["marker-supply-empty", "door-open"].includes(reason),
-    ) || /paper out|out of paper|media-empty|media-needed|media-jam/i.test(detailsOutput);
-    const reason = stateFault
-      ? "The printer is stopped or offline."
-      : notAccepting
-        ? "The printer is not accepting requests."
-        : mediaFault
-          ? `The printer needs attention (${reasons.join(", ")}).`
-          : !stateReady
-            ? "The printer queue did not report idle or printing."
-            : !accepting
-              ? "The printer is not accepting requests."
-              : undefined;
-    const ok = reason === undefined;
-    printerDiagnostics = {
-      queueName: PRINTER_NAME,
-      printerStatusOutput: printerStatusOutput.trim(),
-      acceptingOutput: acceptingOutput.trim(),
-      detailsOutput: detailsOutput.trim(),
-      conclusion: ok ? "ready" : "fault",
-      checkedAt: new Date().toISOString(),
-      error: null,
-    };
-    return { ok, reason };
+    state = await readPrinterState();
   } catch (error) {
     const message = error instanceof Error ? error.message : "lpstat failed.";
+    const emptyState = { printerStatusOutput: "", acceptingOutput: "", detailsOutput: message, deviceOutput: "" };
+    const queueMissing = /no such printer|unknown printer|printer .* not found|does not exist|invalid destination/i.test(message);
     printerDiagnostics = {
       ...printerDiagnostics,
       queueName: PRINTER_NAME,
+      printerStatusOutput: "",
+      acceptingOutput: "",
+      detailsOutput: message,
       conclusion: "fault",
       checkedAt: new Date().toISOString(),
       error: message,
     };
-    return { ok: false, reason: "The print service is not responding." };
+    if (queueMissing) {
+      logOfflinePrinterState("The configured CUPS printer queue is missing.", emptyState);
+      return { ok: false, offline: true, reason: "The printer queue is unavailable." };
+    }
+    return { ok: false, offline: false, reason: "Could not read the printer queue status." };
   }
+
+  const initialStatus = `${state.printerStatusOutput}\n${state.acceptingOutput}`;
+  if (recoverStopped && isStoppedQueue(initialStatus)) {
+    try {
+      await enableAndAcceptPrinterQueue();
+      state = await readPrinterState();
+    } catch (error) {
+      logOfflinePrinterState(`The queue was stopped and recovery failed: ${String(error)}`, state);
+      printerDiagnostics = {
+        queueName: PRINTER_NAME,
+        printerStatusOutput: state.printerStatusOutput.trim(),
+        acceptingOutput: state.acceptingOutput.trim(),
+        detailsOutput: state.detailsOutput.trim(),
+        conclusion: "fault",
+        checkedAt: new Date().toISOString(),
+        error: String(error),
+      };
+      return { ok: false, offline: true, reason: "The printer queue is stopped and could not be re-enabled." };
+    }
+  }
+
+  const allStatus = `${state.printerStatusOutput}\n${state.acceptingOutput}`;
+  const reasonsOutput = state.detailsOutput
+    .split(/\r?\n/)
+    .filter(line => /(?:Alerts|printer-state-reasons):/i.test(line))
+    .map(line => line.replace(/^.*?(?:Alerts|printer-state-reasons):/i, ""))
+    .join(" ");
+  const reasons = reasonsOutput.toLowerCase().split(/[\s,]+/)
+    .filter(reason => reason && !/(?:-warning|-report)$/.test(reason));
+  const notAccepting = /not accepting requests/i.test(state.acceptingOutput);
+  const accepting = /accepting requests/i.test(state.acceptingOutput) && !notAccepting;
+  const queueStopped = isStoppedQueue(allStatus);
+  const mediaFault = reasons.some(reason =>
+    ["media-empty", "media-empty-error", "media-needed", "media-jam", "marker-supply-empty", "door-open"].includes(reason),
+  );
+  const deviceUri = state.deviceOutput.match(/device for [^:]+:\s*(\S+)/i)?.[1] ?? "";
+  let lsusbOutput = "";
+  if (/^usb:/i.test(deviceUri)) {
+    try {
+      lsusbOutput = await runPrinterCommand("lsusb", []);
+      if (!/\bcanon\b|\b04a9:/i.test(lsusbOutput)) {
+        logOfflinePrinterState("The configured USB printer device is not present in lsusb output.", state, lsusbOutput);
+        printerDiagnostics = {
+          queueName: PRINTER_NAME,
+          printerStatusOutput: state.printerStatusOutput.trim(),
+          acceptingOutput: state.acceptingOutput.trim(),
+          detailsOutput: state.detailsOutput.trim(),
+          conclusion: "fault",
+          checkedAt: new Date().toISOString(),
+          error: "Canon USB device was not found.",
+        };
+        return { ok: false, offline: true, reason: "The printer USB device is not connected." };
+      }
+    } catch {
+      // lpstat remains the source of queue state when lsusb is unavailable.
+    }
+  }
+
+  const reason = queueStopped
+    ? "The printer queue remains stopped after recovery."
+    : notAccepting || !accepting
+      ? "The printer is not accepting requests."
+      : mediaFault
+        ? `The printer needs attention (${reasons.join(", ")}).`
+        : undefined;
+  printerDiagnostics = {
+    queueName: PRINTER_NAME,
+    printerStatusOutput: state.printerStatusOutput.trim(),
+    acceptingOutput: state.acceptingOutput.trim(),
+    detailsOutput: state.detailsOutput.trim(),
+    conclusion: reason ? "fault" : "ready",
+    checkedAt: new Date().toISOString(),
+    error: null,
+  };
+  return { ok: reason === undefined, offline: false, reason };
 }
 
 export async function printerReady(): Promise<{ ok: boolean; reason?: string }> {
-  if (printerStatus === "disabled") {
+  if (printerOverride === "disabled") {
     return { ok: false, reason: printerReason ?? "Printing is temporarily unavailable." };
   }
-  return checkPrinterHardware();
+  const result = await checkPrinterHardware(true);
+  if (result.ok && printerOverride === "auto" && printerStatus === "disabled") {
+    printerStatus = "enabled";
+    printerReason = null;
+    db.prepare("UPDATE system_config SET value = 'enabled' WHERE key = 'printer_status'").run();
+    logSystem("PRINTER_RECOVERED", "Printer queue recovered and is accepting jobs.");
+  }
+  return result;
+}
+
+export async function getPrinterAvailability(recoverStopped = false): Promise<PrinterHardwareCheck> {
+  return checkPrinterHardware(recoverStopped);
+}
+
+export async function recoverPrinterQueue(): Promise<void> {
+  await enableAndAcceptPrinterQueue();
 }
 
 async function pollPrinter() {
-  const r = await checkPrinterHardware();
+  const r = await getPrinterAvailability();
   if (r.ok) recordSensorActivity("printer", "Ready");
   else recordSensorActivity("printer", r.reason ?? "Not ready", "fault");
 }
