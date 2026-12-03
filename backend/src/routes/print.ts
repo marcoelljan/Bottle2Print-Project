@@ -536,6 +536,9 @@ async function retryStalledPrintJob(
     logSystem("PRINT_CREDIT_HOLD_REUSED", `session=${job.sessionId}; holdId=${job.holdId}; amount=${job.totalCost}; previous_job=${jobId}`);
 
     logLpCommand(jobId, job.cupsArgs);
+    void getCupsPrinterReasons().then(reasons => {
+      logSystem("PRINTER_RAW_REASON_SAMPLE", `job=${jobId}; at=0s; lpstat=${JSON.stringify(reasons)}`);
+    }).catch(() => {});
     const { stdout } = await new Promise<{ stdout: string }>((resolve, reject) => {
       execFile("lp", job.cupsArgs, { timeout: 120000 }, (error, output, stderr) => {
         if (error) return reject(new Error(String(stderr || error.message)));
@@ -963,6 +966,7 @@ function watchJob(jobId: string) {
   let queueCheckFailureLogged = false;
   let missingFromQueueChecks = 0;
   let checkInProgress = false;
+  const rawReasonSamples = new Set<number>();
   const timer = setInterval(() => {
     if (checkInProgress) return;
     checkInProgress = true;
@@ -994,16 +998,19 @@ function watchJob(jobId: string) {
           clearInterval(timer);
           return;
         }
+        const elapsedSeconds = Math.floor((Date.now() - started) / 5000) * 5;
+        for (const sampleAt of [5, 15, 30]) {
+          if (elapsedSeconds >= sampleAt && !rawReasonSamples.has(sampleAt)) {
+            rawReasonSamples.add(sampleAt);
+            logSystem("PRINTER_RAW_REASON_SAMPLE", `job=${jobId}; at=${sampleAt}s; lpstat=${JSON.stringify(printerReasons)}; jobReasons=${JSON.stringify(jobState.reasons)}`);
+          }
+        }
         if (availability.offline && jobState.state !== "completed") {
           enterPrinterOffline(jobId, timer, availability.reason ?? "The printer queue or USB device is unavailable.");
           return;
         }
         const problem = classifyPrinterProblem(`${printerReasons} ${jobState.reasons}`);
-        if (problem && job && !job.refunded && jobState.state !== "completed") {
-          if (problem === "WRONG_PAPER_SIZE") {
-            enterPaperMismatch(jobId, timer, "CUPS reported a media-size mismatch.", "cups");
-            return;
-          }
+        if (problem && problem !== "WRONG_PAPER_SIZE" && job && !job.refunded && jobState.state !== "completed") {
           if (problem === "NO_PAPER" || problem === "PAPER_JAM") {
             holdForPaperFault(jobId, timer, problem);
             return;
@@ -1150,7 +1157,8 @@ function holdForPaperFault(
     } catch (error) {
       logSystem("PRINT_PAPER_FAULT_STATUS_UPDATE_FAILED", `session=${job.sessionId}; job=${jobId}; error=${String(error)}`);
     }
-    const alert = getOpenPrinterAlert(jobId) ?? createAlertForJob(type, job, jobId);
+    const previousAlert = getOpenPrinterAlert(jobId);
+    const alert = previousAlert?.type === type ? previousAlert : createAlertForJob(type, job, jobId);
     if (alert.job_id === jobId) job.alertId = alert.id;
     armStallRefundTimer(jobId);
     logSystem("PRINT_PAPER_FAULT_HELD", `session=${job.sessionId}; job=${jobId}; type=${type}; holdId=${job.holdId}; amount=${job.totalCost}`);
@@ -1224,7 +1232,7 @@ function enterPrinterOffline(jobId: string, watcher: NodeJS.Timeout, reason: str
   });
 }
 
-router.get("/api/print/job/:jobId", (req, res) => {
+router.get("/api/print/job/:jobId", async (req, res) => {
   const jobId = req.params.jobId;
   if (!/^[A-Za-z0-9_.-]+$/.test(jobId)) return res.status(400).json({ error: "Invalid job." });
   const trackedJob = printJobs.get(jobId);
@@ -1236,7 +1244,20 @@ router.get("/api/print/job/:jobId", (req, res) => {
     });
   }
   if (trackedJob?.stalled) {
-    const alert = getOpenPrinterAlert(jobId);
+    let alert = getOpenPrinterAlert(jobId);
+    if (alert && alert.type !== "NO_PAPER" && alert.type !== "PAPER_JAM") {
+      try {
+        const reasons = await getCupsPrinterReasons();
+        const problem = classifyPrinterProblem(reasons);
+        if (problem === "NO_PAPER" || problem === "PAPER_JAM") {
+          alert = createAlertForJob(problem, trackedJob, jobId);
+          trackedJob.alertId = alert.id;
+          trackedJob.probableMismatch = false;
+        }
+      } catch (error) {
+        logSystem("PRINT_STALLED_PAPER_FAULT_CHECK_FAILED", `session=${trackedJob.sessionId}; job=${jobId}; error=${String(error)}`);
+      }
+    }
     if (alert) {
       return res.json({
         state: "attention",
@@ -1694,6 +1715,9 @@ router.post("/api/print/qr-confirm/:sessionId", async (req, res) => {
   logSystem("PRINT_CREDIT_HOLD_CREATED", `session=${sessionId}; holdId=${holdId}; amount=${totalCost}; guest=${isGuest}`);
 
   logLpCommand(null, lpArgs);
+  void getCupsPrinterReasons().then(reasons => {
+    logSystem("PRINTER_RAW_REASON_SAMPLE", `job=pending; at=0s; lpstat=${JSON.stringify(reasons)}`);
+  }).catch(() => {});
   execFile("lp", lpArgs, { timeout: 120000 }, (error, stdout, stderr) => {
     if (error) {
       try {

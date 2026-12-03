@@ -157,10 +157,16 @@ export default function PrintScreen({ onBack, theme, onToggleTheme }: Props) {
   ) => {
     const previous = printerAlertRef.current;
     if (next) {
-      const jobKey = `${sessionId ?? ""}:${next.job_id ?? printJobIdRef.current ?? ""}`;
-      if (seenPrinterAlertKeysRef.current.has(jobKey)) return;
-      seenPrinterAlertKeysRef.current.add(jobKey);
+      const priority = (alert: PrinterAlert) => {
+        if (alert.type === "NO_PAPER" || alert.type === "PAPER_JAM") return 3;
+        if (alert.type === "PRINTER_OFFLINE") return 2;
+        return 1;
+      };
+      if (previous && priority(next) < priority(previous)) return;
       if (previous?.id === next.id) return;
+      const alertKey = `${sessionId ?? ""}:${next.job_id ?? printJobIdRef.current ?? ""}:${next.id}:${next.type}`;
+      if (seenPrinterAlertKeysRef.current.has(alertKey)) return;
+      seenPrinterAlertKeysRef.current.add(alertKey);
       printerAlertRef.current = next;
       console.info("[printer-alert] transition", {
         from: previous?.type ?? null,
@@ -736,7 +742,15 @@ export default function PrintScreen({ onBack, theme, onToggleTheme }: Props) {
     autoReturnHome = false,
   ) => {
     const activeJobId = printJobIdRef.current ?? printJobId;
-    if (!activeJobId) return;
+    if (!activeJobId) {
+      if (action === "retry") {
+        transitionPrinterAlert(null, "retry-without-job");
+        setStep("confirm");
+        printingRef.current = false;
+        printActionPendingRef.current = false;
+      }
+      return;
+    }
     setErrorMsg("");
     if (action === "change") {
       printActionPendingRef.current = true;
