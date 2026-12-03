@@ -437,6 +437,9 @@ interface SensorStatus {
       printerStatusOutput: string;
       acceptingOutput: string;
       detailsOutput: string;
+      rawOutput: string;
+      outcome: "NO_PAPER" | "OFFLINE" | "PAPER_MISMATCH" | "OK" | "UNKNOWN";
+      inkLow: boolean;
       conclusion: "ready" | "fault" | "unknown";
       checkedAt: string | null;
       error: string | null;
@@ -1829,6 +1832,10 @@ const adjustCredits = async (mode: "add" | "remove") => {
   }
 
   const printerStatus = sensorStatus?.printer;
+  const printerOutcome = printerStatus?.diagnostics?.outcome ?? "UNKNOWN";
+  const printerUpdatedSeconds = printerStatus?.diagnostics?.checkedAt
+    ? Math.max(0, Math.floor((Date.now() - Date.parse(printerStatus.diagnostics.checkedAt)) / 1000))
+    : null;
 
   return (
     <div style={fullScreen} data-nokb>
@@ -3112,36 +3119,52 @@ const adjustCredits = async (mode: "add" | "remove") => {
             </div>
 
             {printerStatus && (
-              <section style={{ ...adminStatCard, display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
-                <div>
-                  <div style={adminStatLabel}>PRINTER AVAILABILITY</div>
-                  <div style={{ fontSize: 14, fontWeight: 800, marginTop: 5, color: printerStatus.status === "enabled" ? "var(--kiosk-success-text)" : "var(--kiosk-danger-text)" }}>
-                    {printerStatus.status === "enabled" ? "Enabled" : "Disabled"}
+              <section style={{ ...adminStatCard, display: "flex", flexWrap: "wrap", alignItems: "flex-start", justifyContent: "space-between", gap: 16 }}>
+                <div style={{ minWidth: 240, flex: 1 }}>
+                  <div style={adminStatLabel}>PRINTER</div>
+                  <span style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    marginTop: 6,
+                    padding: "4px 9px",
+                    borderRadius: 999,
+                    fontSize: 12,
+                    fontWeight: 800,
+                    color: printerOutcome === "NO_PAPER" || printerOutcome === "OFFLINE"
+                      ? "var(--kiosk-danger-text)"
+                      : printerOutcome === "UNKNOWN" ? "var(--admin-muted)" : "var(--kiosk-success-text)",
+                    background: printerOutcome === "NO_PAPER" || printerOutcome === "OFFLINE"
+                      ? "rgba(231, 76, 60, 0.12)"
+                      : printerOutcome === "UNKNOWN" ? "var(--admin-input)" : "rgba(46, 204, 113, 0.12)",
+                  }}>
+                    {printerOutcome === "NO_PAPER" ? "Out of paper"
+                      : printerOutcome === "OFFLINE" ? "Printer offline"
+                        : printerOutcome === "UNKNOWN" ? "Checking printer"
+                          : "Printer ready"}
+                  </span>
+                  <div style={{ fontSize: 12, marginTop: 7, color: printerOutcome === "NO_PAPER" || printerOutcome === "OFFLINE" ? "var(--kiosk-danger-text)" : "var(--admin-secondary)" }}>
+                    {printerOutcome === "NO_PAPER" ? "Out of paper. Load paper in the printer."
+                      : printerOutcome === "OFFLINE" ? "Printer offline. Check power and USB."
+                        : printerOutcome === "UNKNOWN" ? "Checking the printer status."
+                          : "Printer ready"}
                   </div>
-                  <div style={{ fontSize: 11, color: "var(--admin-muted)", marginTop: 4 }}>
-                    {printerStatus.override === "auto"
-                      ? `Automatic · ${printerStatus.consecutiveBadReadings}/3 bad · ${printerStatus.consecutiveGoodReadings}/3 good checks`
-                      : `Manual override: ${printerStatus.override}`}
-                    {printerStatus.reason ? ` · ${printerStatus.reason}` : ""}
-                  </div>
+                  {printerOutcome === "OK" && printerStatus.diagnostics?.inkLow && (
+                    <div style={{ fontSize: 11, color: "#b77900", marginTop: 4 }}>Ink is running low</div>
+                  )}
+                  {printerUpdatedSeconds !== null && (
+                    <div style={{ fontSize: 11, color: "var(--admin-muted)", marginTop: 4 }}>Updated {printerUpdatedSeconds}s ago</div>
+                  )}
                   {printerStatus.diagnostics && (
                     <details style={{ marginTop: 8, fontSize: 11, color: "var(--admin-muted)" }}>
-                      <summary>Raw CUPS check · {printerStatus.diagnostics.queueName} · conclusion: {printerStatus.diagnostics.conclusion}</summary>
+                      <summary>Show technical details</summary>
                       <pre style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere", padding: 8, borderRadius: 6, background: "var(--admin-input)", color: "var(--admin-text)" }}>
-{[
-  `lpstat -p ${printerStatus.diagnostics.queueName}`,
-  printerStatus.diagnostics.printerStatusOutput || printerStatus.diagnostics.error || "(no output)",
-  `lpstat -a ${printerStatus.diagnostics.queueName}`,
-  printerStatus.diagnostics.acceptingOutput || "(no output)",
-  `lpstat -l -p ${printerStatus.diagnostics.queueName}`,
-  printerStatus.diagnostics.detailsOutput || "(no output)",
-].join("\n")}
+{printerStatus.diagnostics.rawOutput || printerStatus.diagnostics.error || "(no output)"}
                       </pre>
                     </details>
                   )}
                 </div>
                 <label style={{ display: "flex", alignItems: "center", gap: 8, color: "var(--admin-text)", fontSize: 12, fontWeight: 700 }}>
-                  Manual override
+                  Printer override
                   <select
                     value={printerStatus.override}
                     disabled={printerOverrideSaving}

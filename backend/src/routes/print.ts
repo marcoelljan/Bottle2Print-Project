@@ -26,6 +26,7 @@ import {
   restoreRfidCredits,
 } from "../rfidCredits";
 import {
+  classifyPrinterOutcome,
   classifyPrinterProblem,
   createPrinterAlert,
   getOpenPrinterAlert,
@@ -378,7 +379,13 @@ export async function refundTrackedPrintJob(jobId: string, reason: string): Prom
   return refundPrintJob(jobId, reason);
 }
 
-export async function resumeTrackedPrintJob(jobId: string): Promise<{ success: boolean; error?: string; jobId?: string }> {
+export async function resumeTrackedPrintJob(jobId: string): Promise<{
+  success: boolean;
+  error?: string;
+  errorCode?: string;
+  alert?: unknown;
+  jobId?: string;
+}> {
   const job = printJobs.get(jobId);
   if (!job || job.refunded || !job.alertId) return { success: false, error: "No held job is available." };
   if (job.stalled) return { success: false, error: "This canceled job must be resubmitted through the kiosk." };
@@ -473,7 +480,7 @@ async function cancelJobBeforeResubmit(jobId: string): Promise<void> {
 async function retryStalledPrintJob(
   jobId: string,
   settings?: RetryPrintSettings,
-): Promise<{ success: boolean; error?: string; jobId?: string }> {
+): Promise<{ success: boolean; error?: string; errorCode?: string; alert?: unknown; jobId?: string }> {
   const job = printJobs.get(jobId);
   if (!job || job.refunded || (!job.stalled && !job.alertId)) {
     return { success: false, error: "No held print is available to retry." };
@@ -484,10 +491,45 @@ async function retryStalledPrintJob(
   let retrySubmitted = false;
 
   try {
+    const initialStatus = await getPrinterAvailability(true);
+    const initialOutcome = classifyPrinterOutcome(initialStatus.rawOutput, initialStatus.offline);
+    if (initialOutcome === "NO_PAPER") {
+      const alert = createAlertForJob("NO_PAPER", job, jobId);
+      job.alertId = alert.id;
+      job.probableMismatch = false;
+      return {
+        success: false,
+        error: "Out of paper. Load paper, then tap Retry. Your credits are safe.",
+        errorCode: "PAPER_FAULT",
+        alert,
+      };
+    }
+    if (initialOutcome === "OFFLINE") {
+      return {
+        success: false,
+        error: "Printer offline. Check power and USB before retrying.",
+        errorCode: "PRINTER_OFFLINE",
+      };
+    }
+
     await cancelJobBeforeResubmit(jobId);
     await recoverPrinterQueue();
     const readiness = await printerReady();
-    if (!readiness.ok) return { success: false, error: `Printer is not ready yet. ${readiness.reason}` };
+    const retryOutcome = classifyPrinterOutcome(readiness.rawOutput, readiness.offline);
+    if (retryOutcome === "NO_PAPER") {
+      const alert = createAlertForJob("NO_PAPER", job, jobId);
+      job.alertId = alert.id;
+      job.probableMismatch = false;
+      return {
+        success: false,
+        error: "Out of paper. Load paper, then tap Retry. Your credits are safe.",
+        errorCode: "PAPER_FAULT",
+        alert,
+      };
+    }
+    if (retryOutcome === "OFFLINE" || !readiness.ok) {
+      return { success: false, error: `Printer is not ready yet. ${readiness.reason}`, errorCode: "PRINTER_OFFLINE" };
+    }
     const next = settings ?? {
       paperSize: job.paperSize,
       layout: job.layout,
@@ -709,7 +751,13 @@ router.post("/api/print/retry/:jobId", async (req, res) => {
   const result = job?.stalled || (job?.alertId && settings)
     ? await retryStalledPrintJob(req.params.jobId, settings)
     : await resumeTrackedPrintJob(req.params.jobId);
-  if (!result.success) return res.status(409).json({ error: result.error });
+  if (!result.success) {
+    return res.status(409).json({
+      error: result.error,
+      errorCode: result.errorCode,
+      alert: result.alert,
+    });
+  }
   res.json({
     success: true,
     jobId: result.jobId,
@@ -890,7 +938,7 @@ function getCupsPrinterReasons(): Promise<string> {
       // lpstat differs by CUPS version: reasons may appear after "Alerts:",
       // "printer-state-reasons:", "printer-state-reasons=", or as a bare alert line.
       // Return the full raw output so the classifier can detect every supported form.
-      resolve(text.toLowerCase());
+      resolve(text);
     });
   });
 }
@@ -995,7 +1043,7 @@ function watchJob(jobId: string) {
       queueCheckFailureLogged = false;
       const queued = containsCupsJob(String(out || ""), jobId);
       if (printJobs.get(jobId)?.isGuest) touchGuest();
-      Promise.all([getCupsJobState(jobId), getCupsPrinterReasons(), getPrinterAvailability(true)]).then(([jobState, printerReasons, availability]) => {
+      Promise.all([getCupsJobState(jobId), getPrinterAvailability(true)]).then(([jobState, availability]) => {
         const job = printJobs.get(jobId);
         if (!job || job.refunded || job.stalled) {
           clearInterval(timer);
@@ -1005,19 +1053,23 @@ function watchJob(jobId: string) {
         for (const sampleAt of [5, 15, 30]) {
           if (elapsedSeconds >= sampleAt && !rawReasonSamples.has(sampleAt)) {
             rawReasonSamples.add(sampleAt);
-            logSystem("PRINTER_RAW_REASON_SAMPLE", `job=${jobId}; at=${sampleAt}s; lpstat=${JSON.stringify(printerReasons)}; jobReasons=${JSON.stringify(jobState.reasons)}`);
+            logSystem("PRINTER_RAW_REASON_SAMPLE", `job=${jobId}; at=${sampleAt}s; lpstat=${JSON.stringify(availability.rawOutput)}; jobReasons=${JSON.stringify(jobState.reasons)}`);
           }
+        }
+        const printerOutcome = classifyPrinterOutcome(
+          `${availability.rawOutput}\n${jobState.reasons}`,
+          availability.offline,
+        );
+        if (printerOutcome === "NO_PAPER" && jobState.state !== "completed") {
+          holdForPaperFault(jobId, timer, "NO_PAPER");
+          return;
         }
         if (availability.offline && jobState.state !== "completed") {
           enterPrinterOffline(jobId, timer, availability.reason ?? "The printer queue or USB device is unavailable.");
           return;
         }
-        const problem = classifyPrinterProblem(`${printerReasons} ${jobState.reasons}`);
+        const problem = classifyPrinterProblem(`${availability.rawOutput} ${jobState.reasons}`);
         if (problem && problem !== "WRONG_PAPER_SIZE" && job && !job.refunded && jobState.state !== "completed") {
-          if (problem === "NO_PAPER" || problem === "PAPER_JAM") {
-            holdForPaperFault(jobId, timer, problem);
-            return;
-          }
           const previousAlert = getOpenPrinterAlert(jobId);
           const alert = previousAlert ?? createAlertForJob(problem, job, jobId);
           if (alert.job_id === jobId) job.alertId = alert.id;
@@ -1068,7 +1120,8 @@ function watchJob(jobId: string) {
           };
           lastState = jobState.state;
 
-          if (Date.now() - lastProgressAt >= stallTimeoutMs) {
+          if (Date.now() - lastProgressAt >= stallTimeoutMs &&
+              classifyPrinterOutcome(`${availability.rawOutput}\n${jobState.reasons}`, availability.offline, true) === "PAPER_MISMATCH") {
             enterPaperMismatch(jobId, timer, "No CUPS printing progress was reported before the stall timeout.");
           }
         }
@@ -1248,18 +1301,20 @@ router.get("/api/print/job/:jobId", async (req, res) => {
   }
   if (trackedJob?.stalled) {
     let alert = getOpenPrinterAlert(jobId);
-    if (alert && alert.type !== "NO_PAPER" && alert.type !== "PAPER_JAM") {
-      try {
-        const reasons = await getCupsPrinterReasons();
-        const problem = classifyPrinterProblem(reasons);
-        if (problem === "NO_PAPER" || problem === "PAPER_JAM") {
-          alert = createAlertForJob(problem, trackedJob, jobId);
-          trackedJob.alertId = alert.id;
-          trackedJob.probableMismatch = false;
-        }
-      } catch (error) {
-        logSystem("PRINT_STALLED_PAPER_FAULT_CHECK_FAILED", `session=${trackedJob.sessionId}; job=${jobId}; error=${String(error)}`);
+    try {
+      const currentStatus = await getPrinterAvailability(true);
+      const outcome = classifyPrinterOutcome(currentStatus.rawOutput, currentStatus.offline);
+      if (outcome === "NO_PAPER" && alert?.type !== "NO_PAPER") {
+        alert = createAlertForJob("NO_PAPER", trackedJob, jobId);
+        trackedJob.alertId = alert.id;
+        trackedJob.probableMismatch = false;
+      } else if (outcome === "OFFLINE" && alert?.type !== "NO_PAPER" && alert?.type !== "PRINTER_OFFLINE") {
+        alert = createAlertForJob("PRINTER_OFFLINE", trackedJob, jobId);
+        trackedJob.alertId = alert.id;
+        trackedJob.probableMismatch = false;
       }
+    } catch (error) {
+      logSystem("PRINT_STALLED_PAPER_FAULT_CHECK_FAILED", `session=${trackedJob.sessionId}; job=${jobId}; error=${String(error)}`);
     }
     if (alert) {
       return res.json({
@@ -1618,6 +1673,34 @@ router.post("/api/print/qr-confirm/:sessionId", async (req, res) => {
   const isGuest = rfid === "GUEST";
   const logTable = isGuest ? "guest_print_logs" : "print_logs";
 
+  let printer: Awaited<ReturnType<typeof printerReady>>;
+  try {
+    printer = await printerReady();
+  } catch (error) {
+    releasePrintClaim();
+    console.error("Could not check printer readiness:", error);
+    return res.status(503).json({ error: "Could not check printer readiness. No credits have been deducted; check the printer connection and try again." });
+  }
+  if (!printer.ok) {
+    if (printer.outcome === "NO_PAPER") {
+      releasePrintClaim();
+      return res.status(409).json({
+        error: `Please load your own ${paperSize} paper, then tap Retry. Your credits are safe.`,
+        errorCode: "PAPER_FAULT",
+        alert: {
+          id: -1,
+          type: "NO_PAPER",
+          message: `Please load your own ${paperSize} paper, then tap Retry. Your credits are safe.`,
+          created_at: new Date().toISOString(),
+          job_id: null,
+        },
+      });
+    }
+    releasePrintClaim();
+    logSystem("PRINTER_NOT_READY", `${printer.reason} (${isGuest ? "Guest" : "RFID " + rfid})`);
+    return res.status(503).json({ error: "Printer not ready: " + printer.reason + " No credits were deducted." });
+  }
+
   // [EDIT 2] Not enough credits: keep the file so the user can pay with bottles without re-uploading
   if (isGuest) {
     const guestCredits = getGuestCredits();
@@ -1651,40 +1734,6 @@ router.post("/api/print/qr-confirm/:sessionId", async (req, res) => {
         availableCredits: user.credits,
         shortfall: totalCost - user.credits,
       });
-    }
-  }
-
-  let printer: Awaited<ReturnType<typeof printerReady>>;
-  try {
-    printer = await printerReady();
-  } catch (error) {
-    releasePrintClaim();
-    console.error("Could not check printer readiness:", error);
-    return res.status(503).json({ error: "Could not check printer readiness. No credits have been deducted; check the printer connection and try again." });
-  }
-  if (!printer.ok) {
-    const printerReason = printer.reason ?? "";
-    const reportableNoPaper = /media-empty(?:-error|-warning)?/i.test(printerReason);
-    const reportableSizeOrJam = /media-needed|media-jam/i.test(printerReason);
-    if (reportableNoPaper) {
-      releasePrintClaim();
-      logSystem("PRINT_BLOCKED_NO_PAPER", `session=${sessionId}; paper=${paperSize}; reason=${printerReason}; no CUPS submission or credit hold`);
-      return res.status(409).json({
-        error: `The printer has no paper. Load your own paper (${paperSize}), then tap Retry. No credits were deducted.`,
-        errorCode: "PAPER_FAULT",
-        alert: {
-          id: -1,
-          type: "NO_PAPER",
-          message: `The printer has no paper. Please load your own paper (${paperSize}) into the tray, then tap Retry. Your credits are safe.`,
-          created_at: new Date().toISOString(),
-          job_id: null,
-        },
-      });
-    }
-    if (!reportableSizeOrJam) {
-      releasePrintClaim();
-      logSystem("PRINTER_NOT_READY", `${printerReason} (${isGuest ? "Guest" : "RFID " + rfid})`);
-      return res.status(503).json({ error: "Printer not ready: " + printerReason + " No credits were deducted." });
     }
   }
 

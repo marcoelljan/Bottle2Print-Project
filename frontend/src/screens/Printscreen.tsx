@@ -611,19 +611,12 @@ export default function PrintScreen({ onBack, theme, onToggleTheme }: Props) {
         }),
       });
       const data = await res.json();
-      if (data.errorCode === "PAPER_FAULT" && data.alert) {
+      if ((data.errorCode === "PAPER_FAULT" || data.errorCode === "PRINTER_ALERT_OPEN") && data.alert) {
         const alert = data.alert as PrinterAlert;
-        console.info("[printer-alert] modal transition", {
-          from: printerAlertRef.current?.type ?? null,
-          to: alert.type,
-          source: "cups-pre-submit-no-paper",
-          sessionId,
-        });
-        printerAlertRef.current = alert;
-        seenPrinterAlertKeysRef.current.clear();
-        seenPrinterAlertKeysRef.current.add(`${sessionId}:pre-submit:${alert.type}`);
-        setPrinterAlert(alert);
-        setPrinterAlertProbableMismatch(false);
+        transitionPrinterAlert(
+          alert,
+          data.errorCode === "PAPER_FAULT" ? "cups-pre-submit-no-paper" : "existing-printer-alert",
+        );
         setStep("confirm");
         printingRef.current = false;
         printActionPendingRef.current = false;
@@ -763,9 +756,20 @@ export default function PrintScreen({ onBack, theme, onToggleTheme }: Props) {
     if (!activeJobId) {
       if (action === "retry") {
         transitionPrinterAlert(null, "retry-without-job");
-        setStep("confirm");
         printingRef.current = false;
         printActionPendingRef.current = false;
+        void handlePrint(pendingPaperGuest, true);
+      } else if (action === "change") {
+        transitionPrinterAlert(null, "change-size-without-job");
+        setStep("confirm");
+        setPaperSizeMenuOpen(true);
+        printingRef.current = false;
+        printActionPendingRef.current = false;
+      } else {
+        transitionPrinterAlert(null, "cancel-without-job");
+        setPrintHoldId(null);
+        printingRef.current = false;
+        onBack();
       }
       return;
     }
@@ -804,6 +808,11 @@ export default function PrintScreen({ onBack, theme, onToggleTheme }: Props) {
       const data = await response.json();
       if (!response.ok || !data.success) {
         printActionPendingRef.current = false;
+        if (data.errorCode === "PAPER_FAULT" && data.alert) {
+          transitionPrinterAlert(data.alert as PrinterAlert, "retry-blocked-paper-fault");
+          cancelRequestedRef.current = false;
+          return;
+        }
         if (autoReturnHome && response.status === 409) {
           transitionPrinterAlert(null, "idle-timeout-already-finished");
           onBack();

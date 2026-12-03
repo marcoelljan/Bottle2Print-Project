@@ -62,7 +62,7 @@ export default function PrinterErrorModal({
   const message = probableMismatch
     ? `Printing is taking too long. The loaded paper may not match the selected size (${paperSize}). Load ${paperSize} paper or change the paper size. Your credits are safe.`
     : type === "NO_PAPER"
-      ? "The printer has no paper. Please load your own paper into the tray, then tap Retry. Your credits are safe."
+      ? `Please load your own ${paperSize} paper, then tap Retry. Your credits are safe.`
       : type === "WRONG_PAPER_SIZE"
         ? `Paper size doesn't match. You selected ${paperSize} but the printer has a different size loaded. Your credits are safe.`
         : type === "PAPER_JAM"

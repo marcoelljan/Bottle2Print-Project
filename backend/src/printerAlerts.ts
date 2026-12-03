@@ -9,6 +9,22 @@ export type PrinterAlertType =
   | "COVER_OPEN"
   | "INK_EMPTY";
 
+export type PrinterOutcome = "NO_PAPER" | "OFFLINE" | "PAPER_MISMATCH" | "OK";
+
+const PAPER_FAULT_REASON =
+  /(?:^|[^a-z0-9_-])(?:media-empty-error|media-needed-error|media-empty|media-needed|media-jam-error|media-jam)(?=$|[^a-z0-9_-])/i;
+
+export function classifyPrinterOutcome(
+  rawStatus: string,
+  offline = false,
+  stalled = false,
+): PrinterOutcome {
+  if (PAPER_FAULT_REASON.test(rawStatus)) return "NO_PAPER";
+  if (offline) return "OFFLINE";
+  if (stalled) return "PAPER_MISMATCH";
+  return "OK";
+}
+
 export interface PrinterAlert {
   id: number;
   kiosk_id: string;
@@ -38,14 +54,12 @@ export interface PrinterAlertContext {
 export function classifyPrinterProblem(reasonText: string): PrinterAlertType | null {
   const reasons = reasonText.toLowerCase()
     .split(/[\s,;]+/)
-    .filter(reason => reason && (!/(?:-warning|-report)$/.test(reason) || reason === "media-empty-warning"))
+    .filter(reason => reason && !/(?:-warning|-report)$/.test(reason))
     .join(" ");
+  if (classifyPrinterOutcome(reasons) === "NO_PAPER") return "NO_PAPER";
   if (/media-size-mismatch|size mismatch|requested media .* loaded paper|loaded paper .* requested media/.test(reasons)) {
     return "WRONG_PAPER_SIZE";
   }
-  if (/\bmedia-jam\b/.test(reasons)) return "PAPER_JAM";
-  if (/\bmedia-needed\b/.test(reasons)) return "WRONG_PAPER_SIZE";
-  if (/\b(?:media-empty|media-empty-error|media-empty-warning)\b/.test(reasons)) return "NO_PAPER";
   if (/\boffline\b|printer-not-connected|connecting-to-device/.test(reasons)) return "PRINTER_OFFLINE";
   if (/\bcover-open\b|door-open/.test(reasons)) return "COVER_OPEN";
   if (/marker-supply-empty|ink.*empty|cartridge.*empty/.test(reasons)) return "INK_EMPTY";
@@ -84,7 +98,7 @@ if (!printerAlertColumns.some(column => column.name === "last_notified_at")) {
 const ALERT_COPY: Record<PrinterAlertType, { title: string; instruction: (size: string) => string }> = {
   NO_PAPER: {
     title: "Out of paper",
-    instruction: size => `Refill paper (${size}).`,
+    instruction: size => `Load paper (${size}).`,
   },
   PAPER_JAM: {
     title: "Paper jam",
@@ -188,8 +202,10 @@ export function createPrinterAlert(type: PrinterAlertType, context: PrinterAlert
     JSON.stringify(context),
   );
   const alert = db.prepare("SELECT * FROM printer_alerts WHERE id = ?").get(Number(result.lastInsertRowid)) as PrinterAlert;
-  db.prepare("INSERT INTO activity_logs (admin_user, action, details) VALUES ('System Kiosk', ?, ?)")
-    .run("PRINTER_ALERT_OPENED", `${alert.type}: ${alert.message}; job=${alert.job_id}; user=${alert.user_id}`);
+  if (alert.type !== "NO_PAPER") {
+    db.prepare("INSERT INTO activity_logs (admin_user, action, details) VALUES ('System Kiosk', ?, ?)")
+      .run("PRINTER_ALERT_OPENED", `${alert.type}: ${alert.message}; job=${alert.job_id}; user=${alert.user_id}`);
+  }
   broadcast({ type: "printer_alert", alert });
   sendTelegram(alert, context);
   return alert;
@@ -205,8 +221,10 @@ export function resolvePrinterAlert(id: number, resolvedBy: string, creditsRefun
     return db.prepare("SELECT * FROM printer_alerts WHERE id = ?").get(id) as PrinterAlert | undefined ?? null;
   }
   const alert = db.prepare("SELECT * FROM printer_alerts WHERE id = ?").get(id) as PrinterAlert;
-  db.prepare("INSERT INTO activity_logs (admin_user, action, details) VALUES (?, 'PRINTER_ALERT_RESOLVED', ?)")
-    .run(resolvedBy, `${alert.type}: ${alert.message}; credits_refunded=${creditsRefunded}`);
+  if (alert.type !== "NO_PAPER") {
+    db.prepare("INSERT INTO activity_logs (admin_user, action, details) VALUES (?, 'PRINTER_ALERT_RESOLVED', ?)")
+      .run(resolvedBy, `${alert.type}: ${alert.message}; credits_refunded=${creditsRefunded}`);
+  }
   broadcast({ type: "printer_alert_resolved", alert });
   sendResolvedNotification(alert);
   return alert;
