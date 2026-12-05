@@ -22,7 +22,11 @@ import { getInkEstimates, replaceInkCartridge, saveInkYield, type InkCartridge }
 import { PRINTER_NAME } from "../printerConfig";
 import { anonymizeRfidHistory } from "../accountHistory";
 import { clearJam, getJam, notifyJamTofEmpty, requestJamClear } from "../jam";
-import { computeAdminAnalytics } from "../analytics";
+import {
+  computeAdminAnalytics,
+  computeSelectableForecast,
+  parseForecastRange,
+} from "../analytics";
 import { computeAnalyticsSummary } from "../analyticsSummary";
 import {
   getOpenPrinterAlerts,
@@ -568,14 +572,36 @@ router.get("/api/admin/stats", requireAuth, (_req, res) => {
 });
 
 router.get("/api/admin/analytics", requireAuth, (req, res) => {
+  const forecastDays = parseForecastRange(req.query.forecastDays);
+  if (forecastDays === null) {
+    return res.status(400).json({
+      error: "Invalid forecastDays. It must be one of: 7, 14, 30, 90, 365.",
+    });
+  }
   try {
     const currentBinFillPercent = getSensorStatus().bin?.fillPercent ?? null;
     res.json(computeAdminAnalytics(db, {
       range: req.query.range,
+      forecastDays,
       currentBinFillPercent,
     }));
   } catch (err: any) {
     res.status(500).json({ error: "Failed to fetch analytics: " + err.message });
+  }
+});
+
+router.get("/api/forecast", requireAuth, (req, res) => {
+  const days = parseForecastRange(req.query.days);
+  if (days === null) {
+    return res.status(400).json({
+      error: "Invalid forecast range. days must be one of: 7, 14, 30, 90, 365.",
+    });
+  }
+  try {
+    res.json(computeSelectableForecast(db, days));
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "Could not compute forecast.";
+    res.status(500).json({ error: `Failed to calculate forecast: ${message}` });
   }
 });
 

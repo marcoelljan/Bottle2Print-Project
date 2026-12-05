@@ -1,5 +1,10 @@
 import type Database from "better-sqlite3";
 import { getSystemConfig, type SystemConfig } from "./systemConfig";
+import {
+  DEFAULT_FORECAST_RANGE,
+  FORECAST_RANGES,
+  type ForecastRange,
+} from "./shared/forecastRanges";
 
 export type AnalyticsRange = 1 | 7 | 14 | 30 | 90;
 
@@ -80,24 +85,35 @@ export interface ForecastPoint {
   confirmedPrints: number;
 }
 
-export type AnalyticsForecast =
-  | {
-      ready: false;
-      reason: string;
-      activeDays: number;
-    }
-  | {
-      ready: true;
-      activeDays: number;
-      method: string;
-      avgBottlesPerDay: number;
-      avgGramsPerBottle: number;
-      next7Days: { bottles: number; plasticWeightKg: number; co2SavedG: number; confirmedPrints: number };
-      next30Days: { bottles: number; plasticWeightKg: number; co2SavedG: number; confirmedPrints: number };
-      estimatedBinFullDate?: string;
-      daysUntilBinFull?: number;
-      projectedSeries: ForecastPoint[];
-    };
+export type ForecastGranularity = "day" | "week" | "month";
+
+export interface ForecastChartPoint extends ForecastPoint {
+  label: string;
+}
+
+export interface SelectableForecast {
+  days: ForecastRange;
+  granularity: ForecastGranularity;
+  lowConfidence: boolean;
+  dataPointsUsed: number;
+  actual: ForecastChartPoint[];
+  projected: ForecastChartPoint[];
+}
+
+export interface AnalyticsForecast {
+  ready: true;
+  activeDays: number;
+  lowConfidence: boolean;
+  dataPointsUsed: number;
+  method: string;
+  avgBottlesPerDay: number;
+  avgGramsPerBottle: number;
+  next7Days: { bottles: number; plasticWeightKg: number; co2SavedG: number; confirmedPrints: number };
+  next30Days: { bottles: number; plasticWeightKg: number; co2SavedG: number; confirmedPrints: number };
+  estimatedBinFullDate?: string;
+  daysUntilBinFull?: number;
+  projectedSeries: ForecastPoint[];
+}
 
 export interface AdminAnalyticsPayload {
   range: AnalyticsRange;
@@ -298,6 +314,128 @@ function projectBlendedSeries(values: number[], horizonDays: number): number[] {
   });
 }
 
+function formatForecastLabel(date: string, granularity: ForecastGranularity): string {
+  const parsedDate = new Date(`${date}T00:00:00Z`);
+  if (granularity === "month") {
+    return new Intl.DateTimeFormat("en-PH", {
+      month: "short",
+      year: "numeric",
+      timeZone: "UTC",
+    }).format(parsedDate);
+  }
+  const label = new Intl.DateTimeFormat("en-PH", {
+    month: "short",
+    day: "numeric",
+    timeZone: "UTC",
+  }).format(parsedDate);
+  return granularity === "week" ? `Week of ${label}` : label;
+}
+
+function forecastBucketKey(date: string, granularity: ForecastGranularity): string {
+  if (granularity === "day") return date;
+  const parsedDate = new Date(`${date}T00:00:00Z`);
+  if (granularity === "month") return date.slice(0, 7);
+  const mondayOffset = (parsedDate.getUTCDay() + 6) % 7;
+  return formatDateFromManilaMs(parsedDate.getTime() - mondayOffset * DAY_MS);
+}
+
+function bucketForecastPoints(
+  points: ForecastPoint[],
+  granularity: ForecastGranularity,
+): ForecastChartPoint[] {
+  const buckets = new Map<string, ForecastChartPoint>();
+  for (const point of points) {
+    const key = forecastBucketKey(point.date, granularity);
+    const existing = buckets.get(key);
+    if (existing) {
+      existing.bottles += point.bottles;
+      existing.co2SavedG += point.co2SavedG;
+      existing.confirmedPrints += point.confirmedPrints;
+      continue;
+    }
+    buckets.set(key, {
+      ...point,
+      label: formatForecastLabel(key.length === 7 ? `${key}-01` : key, granularity),
+    });
+  }
+  return Array.from(buckets.values()).map(point => ({
+    ...point,
+    bottles: round1(point.bottles),
+    co2SavedG: round1(point.co2SavedG),
+    confirmedPrints: round1(point.confirmedPrints),
+  }));
+}
+
+export function parseForecastRange(value: unknown): ForecastRange | null {
+  if (value === undefined) return DEFAULT_FORECAST_RANGE;
+  if (typeof value !== "string") return null;
+  return FORECAST_RANGES.find(range => String(range) === value) ?? null;
+}
+
+export function computeSelectableForecast(
+  db: Database.Database,
+  days: ForecastRange,
+  now = new Date(),
+): SelectableForecast {
+  const config = getSystemConfig(db);
+  const { dayStartMs } = manilaDateParts(now);
+  const today = formatDateFromManilaMs(dayStartMs);
+  const oldestActivity = db.prepare(`
+    SELECT MIN(date(created_at, '+8 hours')) AS oldest_date
+    FROM transactions
+    WHERE type IN ('deposit', 'print')
+  `).get() as { oldest_date: string | null };
+  const oldestDateMs = oldestActivity.oldest_date
+    ? Date.parse(`${oldestActivity.oldest_date}T00:00:00Z`)
+    : null;
+  const availableDays = oldestDateMs === null
+    ? 0
+    : Math.max(0, Math.floor((dayStartMs - oldestDateMs) / DAY_MS) + 1);
+  const dataPointsUsed = Math.min(days, availableDays);
+  const startMs = dayStartMs - Math.max(0, dataPointsUsed - 1) * DAY_MS;
+  const startDate = formatDateFromManilaMs(startMs);
+  const history = dataPointsUsed > 0
+    ? buildZeroFilledSeries(
+        queryDailyAggregates(db, startDate, today, config),
+        startMs,
+        dataPointsUsed,
+      )
+    : [];
+  const granularity: ForecastGranularity = days <= 30 ? "day" : days === 90 ? "week" : "month";
+  const dailyProjection: ForecastPoint[] = Array.from(
+    { length: days },
+    (_, index) => ({
+      date: formatDateFromManilaMs(dayStartMs + (index + 1) * DAY_MS),
+      bottles: 0,
+      co2SavedG: 0,
+      confirmedPrints: 0,
+    }),
+  );
+  const bottles = projectBlendedSeries(history.map(point => point.bottlesAccepted), days);
+  const co2 = projectBlendedSeries(history.map(point => point.co2SavedG), days);
+  const prints = projectBlendedSeries(history.map(point => point.confirmedPrints), days);
+  dailyProjection.forEach((point, index) => {
+    point.bottles = round1(bottles[index]);
+    point.co2SavedG = round1(co2[index]);
+    point.confirmedPrints = round1(prints[index]);
+  });
+  const actualPoints: ForecastPoint[] = history.map(point => ({
+    date: point.date,
+    bottles: point.bottlesAccepted,
+    co2SavedG: point.co2SavedG,
+    confirmedPrints: point.confirmedPrints,
+  }));
+
+  return {
+    days,
+    granularity,
+    lowConfidence: dataPointsUsed < days,
+    dataPointsUsed,
+    actual: bucketForecastPoints(actualPoints, granularity),
+    projected: bucketForecastPoints(dailyProjection, granularity),
+  };
+}
+
 function hasBinHistoryTable(db: Database.Database): boolean {
   const row = db
     .prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'bin_history'")
@@ -396,6 +534,7 @@ export function computeAdminAnalytics(
   db: Database.Database,
   options: {
     range?: unknown;
+    forecastDays?: ForecastRange;
     currentBinFillPercent?: number | null;
     now?: Date;
   } = {}
@@ -556,15 +695,30 @@ export function computeAdminAnalytics(
       ? options.currentBinFillPercent
       : binData.latestFillPercent;
 
-  // Forecast computed from the daily series (never stored).
-  // Use at least 30 days of daily series so switching Actual range to 7 days still supports the 14-day requirement.
-  const forecastLookbackDays = Math.max(range, 30);
+  // Forecast history follows the selected horizon and never extends before available transaction data.
+  const forecastHorizon = options.forecastDays ?? DEFAULT_FORECAST_RANGE;
+  const oldestForecastActivity = db.prepare(`
+    SELECT MIN(date(created_at, '+8 hours')) AS oldest_date
+    FROM transactions
+    WHERE type IN ('deposit', 'print')
+  `).get() as { oldest_date: string | null };
+  const oldestForecastDateMs = oldestForecastActivity.oldest_date
+    ? Date.parse(`${oldestForecastActivity.oldest_date}T00:00:00Z`)
+    : null;
+  const availableForecastDays = oldestForecastDateMs === null
+    ? 0
+    : Math.max(0, Math.floor((dayStartMs - oldestForecastDateMs) / DAY_MS) + 1);
+  const dataPointsUsed = Math.min(forecastHorizon, availableForecastDays);
+  const forecastLookbackDays = Math.max(1, dataPointsUsed);
   const forecastStartMs = dayStartMs - (forecastLookbackDays - 1) * DAY_MS;
   const forecastStartDate = formatDateFromManilaMs(forecastStartMs);
-  const forecastSeries =
-    forecastLookbackDays === range
-      ? dailySeries
-      : buildZeroFilledSeries(queryDailyAggregates(db, forecastStartDate, endDate, config), forecastStartMs, forecastLookbackDays);
+  const forecastSeries = dataPointsUsed > 0
+    ? buildZeroFilledSeries(
+        queryDailyAggregates(db, forecastStartDate, endDate, config),
+        forecastStartMs,
+        dataPointsUsed,
+      )
+    : [];
 
   const activeDaysRow = db
     .prepare(
@@ -579,101 +733,97 @@ export function computeAdminAnalytics(
     .get(forecastStartDate, endDate) as { n: number };
   const activeDays = activeDaysRow.n ?? 0;
 
-  let forecast: AnalyticsForecast;
-  if (activeDays < 14) {
-    forecast = {
-      ready: false,
-      reason: "Needs at least 14 days of data",
-      activeDays,
-    };
+  const projectionDays = Math.max(30, forecastHorizon);
+  const bottlesDaily = projectBlendedSeries(
+    forecastSeries.map(d => d.bottlesAccepted),
+    projectionDays
+  );
+  const co2Daily = projectBlendedSeries(
+    forecastSeries.map(d => d.co2SavedG),
+    projectionDays
+  );
+  const printsDaily = projectBlendedSeries(
+    forecastSeries.map(d => d.confirmedPrints),
+    projectionDays
+  );
+
+  const projectedSeries: ForecastPoint[] = Array.from({ length: projectionDays }, (_, idx) => ({
+    date: formatDateFromManilaMs(dayStartMs + (idx + 1) * DAY_MS),
+    bottles: round1(bottlesDaily[idx]),
+    co2SavedG: round1(co2Daily[idx]),
+    confirmedPrints: round1(printsDaily[idx]),
+  }));
+
+  const rangeWeightG = currentRows.reduce((s, r) => s + (r.weight_g ?? 0), 0);
+  let avgGramsPerBottle = 0;
+  if (totals.bottlesAccepted > 0 && rangeWeightG > 0) {
+    avgGramsPerBottle = rangeWeightG / totals.bottlesAccepted;
   } else {
-    const bottlesDaily = projectBlendedSeries(
-      forecastSeries.map(d => d.bottlesAccepted),
-      30
-    );
-    const co2Daily = projectBlendedSeries(
-      forecastSeries.map(d => d.co2SavedG),
-      30
-    );
-    const printsDaily = projectBlendedSeries(
-      forecastSeries.map(d => d.confirmedPrints),
-      30
-    );
-
-    const projectedSeries: ForecastPoint[] = Array.from({ length: 30 }, (_, idx) => ({
-      date: formatDateFromManilaMs(dayStartMs + (idx + 1) * DAY_MS),
-      bottles: round1(bottlesDaily[idx]),
-      co2SavedG: round1(co2Daily[idx]),
-      confirmedPrints: round1(printsDaily[idx]),
-    }));
-
-    const rangeWeightG = currentRows.reduce((s, r) => s + (r.weight_g ?? 0), 0);
-    let avgGramsPerBottle = 0;
-    if (totals.bottlesAccepted > 0 && rangeWeightG > 0) {
-      avgGramsPerBottle = rangeWeightG / totals.bottlesAccepted;
-    } else {
-      const allTimeDeposit = db
-        .prepare(
-          `
-          SELECT
-            COUNT(*) AS bottles,
-              SUM(CASE WHEN upper(trim(COALESCE(size, ''))) IN ('XL', '1.5L', '1.5 L')
-                THEN ? ELSE ? END) AS weight_g
-            FROM transactions
-            WHERE type = 'deposit'
-          `
-          )
-          .get(config.bottleWeightG1_5L, config.bottleWeightGSmall) as { bottles: number; weight_g: number | null };
-      if ((allTimeDeposit.bottles ?? 0) > 0 && (allTimeDeposit.weight_g ?? 0) > 0) {
-        avgGramsPerBottle = (allTimeDeposit.weight_g ?? 0) / allTimeDeposit.bottles;
-      }
+    const allTimeDeposit = db
+      .prepare(
+        `
+        SELECT
+          COUNT(*) AS bottles,
+            SUM(CASE WHEN upper(trim(COALESCE(size, ''))) IN ('XL', '1.5L', '1.5 L')
+              THEN ? ELSE ? END) AS weight_g
+          FROM transactions
+          WHERE type = 'deposit'
+        `
+      )
+      .get(config.bottleWeightG1_5L, config.bottleWeightGSmall) as { bottles: number; weight_g: number | null };
+    if ((allTimeDeposit.bottles ?? 0) > 0 && (allTimeDeposit.weight_g ?? 0) > 0) {
+      avgGramsPerBottle = (allTimeDeposit.weight_g ?? 0) / allTimeDeposit.bottles;
     }
-
-    const sumHorizon = (days: number) => {
-      const bottles = Math.round(projectedSeries.slice(0, days).reduce((s, p) => s + p.bottles, 0));
-      return {
-        bottles,
-        plasticWeightKg: round2((bottles * avgGramsPerBottle) / 1000),
-        co2SavedG: round1(projectedSeries.slice(0, days).reduce((s, p) => s + p.co2SavedG, 0)),
-        confirmedPrints: Math.round(projectedSeries.slice(0, days).reduce((s, p) => s + p.confirmedPrints, 0)),
-      };
-    };
-
-    const forecastTotalBottles = forecastSeries.reduce((s, d) => s + d.bottlesAccepted, 0);
-    const avgBottlesPerDay = round2(forecastTotalBottles / forecastLookbackDays);
-
-    let binProjection: { estimatedBinFullDate: string; daysUntilBinFull: number } | null = null;
-    if (binFillPercent !== null && avgBottlesPerDay > 0) {
-      if (binFillPercent >= 100) {
-        binProjection = {
-          estimatedBinFullDate: endDate,
-          daysUntilBinFull: 0,
-        };
-      } else {
-        const pctPerBottle = binData.observedPctPerBottle ?? DEFAULT_BIN_FILL_PCT_PER_BOTTLE;
-        const pctPerDay = avgBottlesPerDay * pctPerBottle;
-        if (pctPerDay > 0) {
-          const daysUntilBinFull = Math.max(1, Math.ceil((100 - binFillPercent) / pctPerDay));
-          binProjection = {
-            estimatedBinFullDate: formatDateFromManilaMs(dayStartMs + daysUntilBinFull * DAY_MS),
-            daysUntilBinFull,
-          };
-        }
-      }
-    }
-
-    forecast = {
-      ready: true,
-      activeDays,
-      method: "7-day moving average blended with linear regression trend",
-      avgBottlesPerDay,
-      avgGramsPerBottle: round2(avgGramsPerBottle),
-      next7Days: sumHorizon(7),
-      next30Days: sumHorizon(30),
-      ...(binProjection ?? {}),
-      projectedSeries,
-    };
   }
+
+  const sumHorizon = (days: number) => {
+    const bottles = Math.round(projectedSeries.slice(0, days).reduce((s, p) => s + p.bottles, 0));
+    return {
+      bottles,
+      plasticWeightKg: round2((bottles * avgGramsPerBottle) / 1000),
+      co2SavedG: round1(projectedSeries.slice(0, days).reduce((s, p) => s + p.co2SavedG, 0)),
+      confirmedPrints: Math.round(projectedSeries.slice(0, days).reduce((s, p) => s + p.confirmedPrints, 0)),
+    };
+  };
+
+  const forecastTotalBottles = forecastSeries.reduce((s, d) => s + d.bottlesAccepted, 0);
+  const avgBottlesPerDay = dataPointsUsed > 0
+    ? round2(forecastTotalBottles / dataPointsUsed)
+    : 0;
+
+  let binProjection: { estimatedBinFullDate: string; daysUntilBinFull: number } | null = null;
+  if (binFillPercent !== null && avgBottlesPerDay > 0) {
+    if (binFillPercent >= 100) {
+      binProjection = {
+        estimatedBinFullDate: endDate,
+        daysUntilBinFull: 0,
+      };
+    } else {
+      const pctPerBottle = binData.observedPctPerBottle ?? DEFAULT_BIN_FILL_PCT_PER_BOTTLE;
+      const pctPerDay = avgBottlesPerDay * pctPerBottle;
+      if (pctPerDay > 0) {
+        const daysUntilBinFull = Math.max(1, Math.ceil((100 - binFillPercent) / pctPerDay));
+        binProjection = {
+          estimatedBinFullDate: formatDateFromManilaMs(dayStartMs + daysUntilBinFull * DAY_MS),
+          daysUntilBinFull,
+        };
+      }
+    }
+  }
+
+  const forecast: AnalyticsForecast = {
+    ready: true,
+    activeDays,
+    lowConfidence: dataPointsUsed < forecastHorizon,
+    dataPointsUsed,
+    method: "7-day moving average blended with linear regression trend",
+    avgBottlesPerDay,
+    avgGramsPerBottle: round2(avgGramsPerBottle),
+    next7Days: sumHorizon(7),
+    next30Days: sumHorizon(30),
+    ...(binProjection ?? {}),
+    projectedSeries,
+  };
 
   return {
     range,

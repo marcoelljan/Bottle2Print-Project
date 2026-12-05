@@ -21,6 +21,11 @@ import AdminRewardsPanel from "./AdminRewardsPanel";
 import AdminCardsPanel from "./AdminCardsPanel";
 import AdminPrinterInkPanel from "../components/AdminPrinterInkPanel";
 import AdminPrinterAlerts from "../components/AdminPrinterAlerts";
+import {
+  DEFAULT_FORECAST_RANGE,
+  FORECAST_RANGE_OPTIONS,
+  type ForecastRange,
+} from "../../../backend/src/shared/forecastRanges";
 
 interface Props {
   theme: "dark" | "light";
@@ -91,24 +96,31 @@ interface ForecastPoint {
   co2SavedG: number;
   confirmedPrints: number;
 }
-type AnalyticsForecast =
-  | {
-      ready: false;
-      reason: string;
-      activeDays: number;
-    }
-  | {
-      ready: true;
-      activeDays: number;
-      method: string;
-      avgBottlesPerDay: number;
-      avgGramsPerBottle: number;
-      next7Days: { bottles: number; plasticWeightKg: number; co2SavedG: number; confirmedPrints: number };
-      next30Days: { bottles: number; plasticWeightKg: number; co2SavedG: number; confirmedPrints: number };
-      estimatedBinFullDate?: string;
-      daysUntilBinFull?: number;
-      projectedSeries: ForecastPoint[];
-    };
+interface ForecastChartPoint extends ForecastPoint {
+  label: string;
+}
+interface SelectableForecast {
+  days: ForecastRange;
+  granularity: "day" | "week" | "month";
+  lowConfidence: boolean;
+  dataPointsUsed: number;
+  actual: ForecastChartPoint[];
+  projected: ForecastChartPoint[];
+}
+interface AnalyticsForecast {
+  ready: true;
+  activeDays: number;
+  lowConfidence: boolean;
+  dataPointsUsed: number;
+  method: string;
+  avgBottlesPerDay: number;
+  avgGramsPerBottle: number;
+  next7Days: { bottles: number; plasticWeightKg: number; co2SavedG: number; confirmedPrints: number };
+  next30Days: { bottles: number; plasticWeightKg: number; co2SavedG: number; confirmedPrints: number };
+  estimatedBinFullDate?: string;
+  daysUntilBinFull?: number;
+  projectedSeries: ForecastPoint[];
+}
 interface AnalyticsData {
   range: AnalyticsRange;
   timezone: string;
@@ -310,22 +322,28 @@ function AnalyticsSeriesChart({
 function AnalyticsActualVsForecastChart({
   actual,
   projected,
+  days,
+  granularity,
   metric,
   label,
   unitSuffix = "",
 }: {
-  actual: DailyAnalyticsPoint[];
-  projected: ForecastPoint[];
+  actual: ForecastChartPoint[];
+  projected: ForecastChartPoint[];
+  days: ForecastRange;
+  granularity: "day" | "week" | "month";
   metric: ForecastMetric;
   label: string;
   unitSuffix?: string;
 }) {
   const actualValues = actual.map(d => ({
     date: d.date,
-    value: metric === "bottles" ? d.bottlesAccepted : metric === "co2SavedG" ? d.co2SavedG : d.confirmedPrints,
+    label: d.label,
+    value: metric === "bottles" ? d.bottles : metric === "co2SavedG" ? d.co2SavedG : d.confirmedPrints,
   }));
   const projValues = projected.map(p => ({
     date: p.date,
+    label: p.label,
     value: p[metric],
   }));
   const allVals = [...actualValues, ...projValues].map(v => v.value);
@@ -345,7 +363,7 @@ function AnalyticsActualVsForecastChart({
     <div style={{ ...adminStatCard, minWidth: 0, padding: "12px 16px 8px" }}>
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap", marginBottom: 4 }}>
         <div style={{ fontSize: 14, fontWeight: 700, color: "var(--admin-text)" }}>
-          {label}: Actual vs. 30-day forecast (estimate)
+          {label}: Actual vs. {days === 365 ? "1-year" : `${days}-day`} forecast by {granularity} (estimate)
         </div>
         <div style={{ display: "flex", alignItems: "center", gap: 14, fontSize: 11 }}>
           <span style={{ color: "var(--kiosk-info-text)", fontWeight: 600 }}>━━ Actual</span>
@@ -374,17 +392,17 @@ function AnalyticsActualVsForecastChart({
         )}
         {actualValues.map((p, i) => (
           <circle key={`a-${p.date}`} cx={x(i)} cy={y(p.value)} r="2.2" fill="var(--kiosk-info-text)">
-            <title>{`${p.date} (Actual): ${p.value.toLocaleString()}${unitSuffix}`}</title>
+            <title>{`${p.label} (Actual): ${p.value.toLocaleString()}${unitSuffix}`}</title>
           </circle>
         ))}
         {projValues.map((p, i) => (
           <circle key={`f-${p.date}`} cx={x(actualValues.length + i)} cy={y(p.value)} r="2.2" fill="var(--kiosk-accent-text)">
-            <title>{`${p.date} (Estimate): ${p.value.toLocaleString()}${unitSuffix}`}</title>
+            <title>{`${p.label} (Estimate): ${p.value.toLocaleString()}${unitSuffix}`}</title>
           </circle>
         ))}
-        {actualValues.length > 0 && <text x="48" y="162" fill="var(--admin-muted)" fontSize="10">{actualValues[0].date.slice(5)}</text>}
-        {actualValues.length > 0 && <text x={splitX} y="162" textAnchor="middle" fill="var(--admin-muted)" fontSize="10">Today</text>}
-        {projValues.length > 0 && <text x="788" y="162" textAnchor="end" fill="var(--admin-muted)" fontSize="10">{projValues[projValues.length - 1].date.slice(5)}</text>}
+        {actualValues.length > 0 && <text x="48" y="162" fill="var(--admin-muted)" fontSize="10">{actualValues[0].label}</text>}
+        {actualValues.length > 0 && <text x={splitX} y="162" textAnchor="middle" fill="var(--admin-muted)" fontSize="10">{actualValues[actualValues.length - 1].label}</text>}
+        {projValues.length > 0 && <text x="788" y="162" textAnchor="end" fill="var(--admin-muted)" fontSize="10">{projValues[projValues.length - 1].label}</text>}
       </svg>
     </div>
   );
@@ -580,6 +598,10 @@ export default function AdminScreen({ theme, onToggleTheme }: Props) {
   const [analyticsRange, setAnalyticsRange] = useState<AnalyticsRange>(30);
   const [analyticsView, setAnalyticsView] = useState<AnalyticsView>("range");
   const [selectedAnalyticsDate, setSelectedAnalyticsDate] = useState(() => getManilaDateString());
+  const [forecastRange, setForecastRange] = useState<ForecastRange>(DEFAULT_FORECAST_RANGE);
+  const [selectableForecast, setSelectableForecast] = useState<SelectableForecast | null>(null);
+  const [forecastLoading, setForecastLoading] = useState(false);
+  const [forecastError, setForecastError] = useState("");
   const [forecastMetric, setForecastMetric] = useState<ForecastMetric>("bottles");
   const [showResale, setShowResale] = useState(true);
   const [resalePriceInput, setResalePriceInput] = useState("6");
@@ -593,6 +615,8 @@ export default function AdminScreen({ theme, onToggleTheme }: Props) {
   const [resaleConfigError, setResaleConfigError] = useState("");
   const analyticsRangeRef = useRef<AnalyticsRange>(30);
   useEffect(() => { analyticsRangeRef.current = analyticsRange; }, [analyticsRange]);
+  const forecastRangeRef = useRef<ForecastRange>(DEFAULT_FORECAST_RANGE);
+  useEffect(() => { forecastRangeRef.current = forecastRange; }, [forecastRange]);
   const [refreshTick, setRefreshTick] = useState(0);
 
   const resaleEstimate = useMemo(() => {
@@ -612,8 +636,8 @@ export default function AdminScreen({ theme, onToggleTheme }: Props) {
     }
 
     const actualKg = analytics.totals.plasticWeightKg;
-    const forecast7Kg = analytics.forecast.ready ? analytics.forecast.next7Days.plasticWeightKg : null;
-    const forecast30Kg = analytics.forecast.ready ? analytics.forecast.next30Days.plasticWeightKg : null;
+    const forecast7Kg = analytics.forecast.next7Days.plasticWeightKg;
+    const forecast30Kg = analytics.forecast.next30Days.plasticWeightKg;
 
     const baseRates: Array<{ price: number; label: string }> = [5, 6, 7, 8]
       .map(price => ({ price, label: `₱${price}/kg` }));
@@ -839,7 +863,7 @@ useEffect(() => {
   let active = true;
   if (!analytics) setAnalyticsLoading(true);
   setAnalyticsError("");
-  fetch(`${API}/api/admin/analytics?range=${analyticsRange}`, {
+  fetch(`${API}/api/admin/analytics?range=${analyticsRange}&forecastDays=${forecastRange}`, {
     headers: { Authorization: `Bearer ${token}` },
   }).then(async response => {
     if (!response.ok) throw new Error(`Analytics request failed (${response.status}).`);
@@ -852,7 +876,34 @@ useEffect(() => {
     if (active) setAnalyticsLoading(false);
   });
   return () => { active = false; };
-}, [analyticsRange, passwordChanged, refreshTick, token, verified]);
+}, [analyticsRange, forecastRange, passwordChanged, refreshTick, token, verified]);
+
+useEffect(() => {
+  if (!verified || !passwordChanged || !token) {
+    setSelectableForecast(null);
+    setForecastLoading(false);
+    return;
+  }
+  let active = true;
+  setForecastLoading(true);
+  setForecastError("");
+  authFetch(`/api/forecast?days=${forecastRange}`, {}, token)
+    .then(async response => {
+      const body = await response.json();
+      if (!response.ok) throw new Error(body.error ?? `Forecast request failed (${response.status}).`);
+      return body as SelectableForecast;
+    })
+    .then(data => {
+      if (active) setSelectableForecast(data);
+    })
+    .catch(error => {
+      if (active) setForecastError(error instanceof Error ? error.message : "Could not load forecast.");
+    })
+    .finally(() => {
+      if (active) setForecastLoading(false);
+    });
+  return () => { active = false; };
+}, [forecastRange, passwordChanged, refreshTick, token, verified]);
 
 useEffect(() => {
   if (!verified || !passwordChanged || !token) {
@@ -1267,7 +1318,7 @@ const loadAll = async (tk: string | null, superAdmin: boolean) => {
   };
   const jobs: Promise<any>[] = [
     get(`/api/admin/stats`).then(setStats),
-    get(`/api/admin/analytics?range=${analyticsRangeRef.current}`).then((data: AnalyticsData) => {
+    get(`/api/admin/analytics?range=${analyticsRangeRef.current}&forecastDays=${forecastRangeRef.current}`).then((data: AnalyticsData) => {
       setAnalytics(data);
       setAnalyticsError("");
     }),
@@ -2450,28 +2501,27 @@ const adjustCredits = async (mode: "add" | "remove") => {
                           <div style={{ fontSize: 12, fontWeight: 700, color: "var(--admin-text)", marginBottom: 4 }}>
                             Forecast
                           </div>
-                          {!analytics.forecast.ready ? (
-                            <div style={{ fontSize: 12, color: "var(--kiosk-accent-text)", fontWeight: 600 }}>
-                              {analytics.forecast.reason}
+                          <div style={{ display: "flex", flexDirection: "column", gap: 5, fontSize: 13, color: "var(--admin-secondary)" }}>
+                            <div>
+                              Next 7 days: {analytics.forecast.next7Days.plasticWeightKg.toFixed(2)} kg ×{" "}
+                              {resaleEstimate.activePrice !== null ? `₱${resaleEstimate.activePrice}/kg` : "—"} ={" "}
+                              <strong style={{ color: "var(--kiosk-accent-text)" }}>
+                                {resaleEstimate.forecast7Php !== null ? formatResalePhp(resaleEstimate.forecast7Php) : "—"}
+                              </strong>
                             </div>
-                          ) : (
-                            <div style={{ display: "flex", flexDirection: "column", gap: 5, fontSize: 13, color: "var(--admin-secondary)" }}>
-                              <div>
-                                Next 7 days: {analytics.forecast.next7Days.plasticWeightKg.toFixed(2)} kg ×{" "}
-                                {resaleEstimate.activePrice !== null ? `₱${resaleEstimate.activePrice}/kg` : "—"} ={" "}
-                                <strong style={{ color: "var(--kiosk-accent-text)" }}>
-                                  {resaleEstimate.forecast7Php !== null ? formatResalePhp(resaleEstimate.forecast7Php) : "—"}
-                                </strong>
-                              </div>
-                              <div>
-                                Next 30 days: {analytics.forecast.next30Days.plasticWeightKg.toFixed(2)} kg ×{" "}
-                                {resaleEstimate.activePrice !== null ? `₱${resaleEstimate.activePrice}/kg` : "—"} ={" "}
-                                <strong style={{ color: "var(--kiosk-info-text)" }}>
-                                  {resaleEstimate.forecast30Php !== null ? formatResalePhp(resaleEstimate.forecast30Php) : "—"}
-                                </strong>
-                              </div>
+                            <div>
+                              Next 30 days: {analytics.forecast.next30Days.plasticWeightKg.toFixed(2)} kg ×{" "}
+                              {resaleEstimate.activePrice !== null ? `₱${resaleEstimate.activePrice}/kg` : "—"} ={" "}
+                              <strong style={{ color: "var(--kiosk-info-text)" }}>
+                                {resaleEstimate.forecast30Php !== null ? formatResalePhp(resaleEstimate.forecast30Php) : "—"}
+                              </strong>
                             </div>
-                          )}
+                            <div style={{ color: analytics.forecast.lowConfidence ? "var(--kiosk-accent-text)" : "var(--admin-muted)", fontSize: 11 }}>
+                              {analytics.forecast.lowConfidence
+                                ? `Limited data for the selected ${forecastRange}-day range (${analytics.forecast.dataPointsUsed} historical day(s)); projection may be inaccurate.`
+                                : `Based on ${analytics.forecast.dataPointsUsed} historical day(s) for the selected ${forecastRange}-day range.`}
+                            </div>
+                          </div>
                         </div>
                       </div>
 
@@ -2493,8 +2543,8 @@ const adjustCredits = async (mode: "add" | "remove") => {
                                     {row.tag}
                                   </td>
                                   <td style={td}>{formatResalePhp(row.actualPhp)}</td>
-                                  <td style={td}>{row.forecast7Php !== null ? formatResalePhp(row.forecast7Php) : "Needs at least 14 days of data"}</td>
-                                  <td style={td}>{row.forecast30Php !== null ? formatResalePhp(row.forecast30Php) : "Needs at least 14 days of data"}</td>
+                                  <td style={td}>{row.forecast7Php !== null ? formatResalePhp(row.forecast7Php) : "—"}</td>
+                                  <td style={td}>{row.forecast30Php !== null ? formatResalePhp(row.forecast30Php) : "—"}</td>
                                 </tr>
                               );
                             })}
@@ -2569,7 +2619,37 @@ const adjustCredits = async (mode: "add" | "remove") => {
                           Projected from recorded daily history (7-day moving average blended with linear trend) — estimates only, not guaranteed actuals.
                         </div>
                       </div>
-                      {analytics.forecast.ready && (
+                      <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", justifyContent: "flex-end" }}>
+                        <label htmlFor="forecast-range" style={{ color: "var(--admin-secondary)", fontSize: 12, fontWeight: 700 }}>
+                          Forecast Range
+                        </label>
+                        <select
+                          id="forecast-range"
+                          value={forecastRange}
+                          onChange={event => {
+                            const selected = Number(event.target.value);
+                            const selectedRange = FORECAST_RANGE_OPTIONS.find(option => option.value === selected)?.value;
+                            if (selectedRange !== undefined) setForecastRange(selectedRange);
+                          }}
+                          style={{ ...inputStyle, width: 145, minHeight: 36, padding: "6px 8px", fontSize: 12, cursor: "pointer" }}
+                        >
+                          {FORECAST_RANGE_OPTIONS.map(option => (
+                            <option key={option.value} value={option.value}>{option.label}</option>
+                          ))}
+                        </select>
+                        {forecastLoading && (
+                          <span role="status" style={{ fontSize: 11, color: "var(--admin-muted)" }}>Updating forecast…</span>
+                        )}
+                        {selectableForecast?.lowConfidence && (
+                          <span
+                            title={`${selectableForecast.dataPointsUsed} historical day(s) used`}
+                            style={{ fontSize: 10, fontWeight: 700, padding: "4px 8px", borderRadius: 999, background: "var(--kiosk-warning-bg)", border: "1px solid var(--kiosk-warning-border)", color: "var(--kiosk-accent-text)" }}
+                          >
+                            Limited data - projection may be inaccurate.
+                          </span>
+                        )}
+                      </div>
+                      {selectableForecast && (
                         <div role="group" aria-label="Forecast chart metric" style={{ display: "flex", border: "1px solid var(--admin-border-strong)", borderRadius: 8, overflow: "hidden" }}>
                           {([
                             ["bottles", "Bottles"],
@@ -2594,15 +2674,7 @@ const adjustCredits = async (mode: "add" | "remove") => {
                       )}
                     </div>
 
-                    {!analytics.forecast.ready ? (
-                      <div style={{ ...adminStatCard, padding: "14px 16px", background: "var(--kiosk-warning-bg)", border: "1px solid var(--kiosk-warning-border)" }}>
-                        <div style={{ fontSize: 14, fontWeight: 700, color: "var(--kiosk-accent-text)" }}>{analytics.forecast.reason}</div>
-                        <div style={{ fontSize: 12, color: "var(--admin-secondary)", marginTop: 4 }}>
-                          Recorded activity on {analytics.forecast.activeDays} day(s) so far. Forecast numbers and trend projections appear once at least 14 days of data are available.
-                        </div>
-                      </div>
-                    ) : (
-                      <>
+                    <>
                         <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(175px, 1fr))", gap: 10 }}>
                           <div style={{ ...adminStatCard, padding: "12px 14px" }}>
                             <div style={adminStatLabel}>Next 7 days (estimate)</div>
@@ -2635,14 +2707,20 @@ const adjustCredits = async (mode: "add" | "remove") => {
                           )}
                         </div>
 
-                        <AnalyticsActualVsForecastChart
-                          actual={analytics.dailySeries}
-                          projected={analytics.forecast.projectedSeries}
-                          metric={forecastMetric}
-                          label={forecastMetric === "bottles" ? "Bottles accepted" : forecastMetric === "co2SavedG" ? "Estimated CO₂e saved" : "Prints not refunded"}
-                          unitSuffix={forecastMetric === "co2SavedG" ? " g" : ""}
-                        />
-                      </>
+                    </>
+                    {forecastError && (
+                      <div role="alert" style={{ fontSize: 12, color: "var(--kiosk-danger-text)" }}>{forecastError}</div>
+                    )}
+                    {selectableForecast && (
+                      <AnalyticsActualVsForecastChart
+                        actual={selectableForecast.actual}
+                        projected={selectableForecast.projected}
+                        days={selectableForecast.days}
+                        granularity={selectableForecast.granularity}
+                        metric={forecastMetric}
+                        label={forecastMetric === "bottles" ? "Bottles accepted" : forecastMetric === "co2SavedG" ? "Estimated CO₂e saved" : "Prints not refunded"}
+                        unitSuffix={forecastMetric === "co2SavedG" ? " g" : ""}
+                      />
                     )}
                   </div>
                   )}

@@ -1,7 +1,11 @@
 const assert = require("node:assert/strict");
 const { afterEach, test } = require("node:test");
 const Database = require("better-sqlite3");
-const { computeAdminAnalytics } = require("../dist/analytics.js");
+const {
+  computeAdminAnalytics,
+  computeSelectableForecast,
+  parseForecastRange,
+} = require("../dist/analytics.js");
 
 const databases = [];
 
@@ -129,7 +133,36 @@ test("zero-fills daily series across 1, 7, 14, 30, and 90 day ranges", () => {
   }
 });
 
-test("returns not-ready forecast under 14 days and blended forecast at 14+ days", () => {
+test("selectable forecast validates ranges, adapts granularity, and reports limited history", () => {
+  const db = createTestDb();
+  db.prepare(`
+    INSERT INTO transactions (rfid, type, size, weight_g, co2_saved_g, credits, created_at)
+    VALUES ('CARD1', 'deposit', 'Small', 20, 22.92, 3, '2026-11-18 04:00:00')
+  `).run();
+  const now = new Date("2026-11-25T02:00:00Z");
+
+  assert.equal(parseForecastRange(undefined), 14);
+  assert.equal(parseForecastRange("7"), 7);
+  assert.equal(parseForecastRange("365"), 365);
+  assert.equal(parseForecastRange("21"), null);
+
+  for (const [days, granularity] of [
+    [7, "day"],
+    [14, "day"],
+    [30, "day"],
+    [90, "week"],
+    [365, "month"],
+  ]) {
+    const result = computeSelectableForecast(db, days, now);
+    assert.equal(result.days, days);
+    assert.equal(result.granularity, granularity);
+    assert.equal(result.projected.length > 0, true);
+    assert.equal(result.dataPointsUsed, Math.min(days, 8));
+    assert.equal(result.lowConfidence, days > 8);
+  }
+});
+
+test("forecast follows selected range and keeps estimates visible with limited history", () => {
   const db = createTestDb();
   const now = new Date("2026-11-25T02:00:00Z");
 
@@ -142,12 +175,26 @@ test("returns not-ready forecast under 14 days and blended forecast at 14+ days"
     `).run(dt);
   }
 
-  const tooShort = computeAdminAnalytics(db, { range: 30, currentBinFillPercent: 40, now });
-  assert.deepEqual(tooShort.forecast, {
-    ready: false,
-    reason: "Needs at least 14 days of data",
-    activeDays: 13,
+  const shortHorizon = computeAdminAnalytics(db, {
+    range: 30,
+    forecastDays: 7,
+    currentBinFillPercent: 40,
+    now,
   });
+  assert.equal(shortHorizon.forecast.ready, true);
+  assert.equal(shortHorizon.forecast.lowConfidence, false);
+  assert.equal(shortHorizon.forecast.dataPointsUsed, 7);
+  assert.ok(shortHorizon.forecast.next7Days.bottles > 0);
+
+  const longerHorizon = computeAdminAnalytics(db, {
+    range: 30,
+    forecastDays: 365,
+    currentBinFillPercent: 40,
+    now,
+  });
+  assert.equal(longerHorizon.forecast.ready, true);
+  assert.equal(longerHorizon.forecast.lowConfidence, true);
+  assert.equal(longerHorizon.forecast.dataPointsUsed, 14);
 
   // Add 14th day -> forecast becomes ready
   db.prepare(`
